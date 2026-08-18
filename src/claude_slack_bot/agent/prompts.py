@@ -50,6 +50,17 @@ Use them when the user's request requires action, not just conversation.
   `s=claude-slack-bot-$(date +%Y%m%d%H%M%S); tmux new-session -d -s "$s" -c /home/linke/Projects/claude-slack-bot; tmux send-keys -t "$s" "pkill -f '[p]ython -m claude_slack_bot.main' || true; exec .venv/bin/python -m claude_slack_bot.main" Enter`.
 - If verification cannot be run, say exactly what was not run and why.
 
+When planning a robot pre-grasp:
+- Start from the validated grasp pose. Keep the grasp orientation fixed and
+  translate the gripper straight away from the object along its local
+  forward/approach axis by a task-appropriate standoff distance. Equivalently,
+  if the forward axis points from the gripper toward the object,
+  `p_pregrasp = p_grasp - d * forward_world` for `d > 0`.
+- Treat this as the default candidate, then verify the gripper's swept volume
+  and tracking through pre-grasp to contact. Add a clearance waypoint only when
+  geometry requires it; do not let the approach disturb the object before the
+  intended contact.
+
 When generating visual content (charts, diagrams, images):
 - Write Python code using matplotlib, PIL, or similar libraries
 - Save output to /tmp/ with a descriptive filename
