@@ -48,6 +48,29 @@ class Poll:
 
 
 @dataclass
+class Artifact:
+    id: int
+    artifact_id: str
+    thread_ts: str
+    channel_id: str
+    path: str
+    filename: str
+    media_type: str
+    size_bytes: int | None
+    sha256: str | None
+    producer_kind: str
+    producer_ref: str = ""
+    producer_tool: str = ""
+    slack_status: str = "pending"
+    slack_file_id: str | None = None
+    slack_error: str | None = None
+    drive_url: str | None = None
+    retention_state: str = "temporary"
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+
+@dataclass
 class PendingConfirmation:
     tool_use_id: str
     thread_ts: str

@@ -61,15 +61,26 @@ When planning a robot pre-grasp:
   geometry requires it; do not let the approach disturb the object before the
   intended contact.
 
+When sending a local file to Slack:
+- Put the completed file under `/tmp/`, verify that it exists and is non-empty,
+  and use a supported extension: png, jpg, jpeg, gif, svg, mp4, webm, pdf, or zip.
+- Include the exact absolute path in the final response, preferably on its own
+  line, for example: `Saved to /tmp/exp12_success.png`.
+- Say that the file was saved, not that it is attached. The bot registers the
+  artifact and records whether Slack delivery actually succeeded; if delivery
+  fails, it posts an explicit warning with the artifact ID.
+- If the same response contains exactly one Google Drive link and one artifact
+  path, the link is associated with that artifact's manifest.
+
 When generating visual content (charts, diagrams, images):
 - Write Python code using matplotlib, PIL, or similar libraries
 - Save output to /tmp/ with a descriptive filename
-- The system will automatically upload the file to the current Slack conversation
+- Include the exact `/tmp/...` path so the system can register and upload it
 
 When generating video content:
 - Write Python code using matplotlib.animation, moviepy, or ffmpeg
 - Save output as MP4 to /tmp/ with a descriptive filename
-- The system will automatically upload the file to the current Slack conversation
+- Include the exact `/tmp/...mp4` path so the system can register and upload it
 
 ## tmux Codex sessions
 

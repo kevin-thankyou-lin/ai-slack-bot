@@ -1515,8 +1515,17 @@ class ThreadCoordinator:
             return
         final_text = await buf.finalize()
         async with self.db._connect() as db_conn:
-            await queries.add_message(db_conn, thread_ts, "assistant", final_text)
-        await scan_and_upload_files(client, channel_id, thread_ts, "", final_text)
+            message_id = await queries.add_message(db_conn, thread_ts, "assistant", final_text)
+        await scan_and_upload_files(
+            client,
+            channel_id,
+            thread_ts,
+            "",
+            final_text,
+            db=self.db,
+            producer_kind="assistant_message",
+            producer_ref=str(message_id),
+        )
 
     async def _sync_backend_state(self, thread: Thread) -> None:
         """Push per-thread settings (auto-approve, cwd, resume ID) into the backend."""
@@ -1747,12 +1756,21 @@ class ThreadCoordinator:
                     poll_request = self._extract_poll_request(buf)
                     final_text = await buf.finalize()
                     async with self.db._connect() as db_conn:
-                        await queries.add_message(db_conn, thread_ts, "assistant", final_text)
+                        message_id = await queries.add_message(db_conn, thread_ts, "assistant", final_text)
                     # Scan the assistant's response text for /tmp/ file paths and upload them.
                     # scan_and_upload_files is also called in _handle_tool_use for the
                     # messages/managed backends, but Claude Code runs tools in-process so
                     # only TEXT events reach the coordinator — this is the only hook we have.
-                    await scan_and_upload_files(client, channel_id, thread_ts, "", final_text)
+                    await scan_and_upload_files(
+                        client,
+                        channel_id,
+                        thread_ts,
+                        "",
+                        final_text,
+                        db=self.db,
+                        producer_kind="assistant_message",
+                        producer_ref=str(message_id),
+                    )
                 self._stream_buffers.pop(thread_ts, None)
 
             # Persist the Claude Code session ID for resume after restart
@@ -1917,7 +1935,15 @@ class ThreadCoordinator:
             result = await self._execute_tool(event.tool_name, event.tool_input)
             channel_id = await self._get_channel_id(thread_ts)
             await scan_and_upload_files(
-                client, channel_id, thread_ts, str(event.tool_input.get("command", "")), result
+                client,
+                channel_id,
+                thread_ts,
+                str(event.tool_input.get("command", "")),
+                result,
+                db=self.db,
+                producer_kind="tool",
+                producer_ref=event.tool_use_id,
+                producer_tool=event.tool_name,
             )
 
         async for follow_up in self.backend.send_tool_result(session_id, event.tool_use_id, result):
@@ -1933,7 +1959,15 @@ class ThreadCoordinator:
             blocks = build_summary_block(summary, status)
             await say(text=summary, blocks=blocks, thread_ts=thread_ts)
             return f"Summary posted: {summary}"
-        return await handle_custom_tool(event.tool_name, event.tool_input, channel_id, thread_ts, client)
+        return await handle_custom_tool(
+            event.tool_name,
+            event.tool_input,
+            channel_id,
+            thread_ts,
+            client,
+            db=self.db,
+            producer_ref=event.tool_use_id,
+        )
 
     async def _get_channel_id(self, thread_ts: str) -> str:
         async with self.db._connect() as db:

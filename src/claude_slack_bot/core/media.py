@@ -5,7 +5,8 @@ from pathlib import Path
 
 import structlog
 
-from ..slack.file_upload import upload_file_to_thread
+from ..db.database import Database
+from ..slack.file_upload import register_and_upload_artifact
 
 logger = structlog.get_logger()
 
@@ -16,13 +17,24 @@ async def handle_custom_tool(
     channel_id: str,
     thread_ts: str,
     client: object,
+    *,
+    db: Database,
+    producer_ref: str = "",
 ) -> str:
     """Handle custom tool execution (generate_image, create_video).
 
     Returns the result string to send back to the agent.
     """
     if tool_name in ("generate_image", "create_video"):
-        return await _handle_media_generation(tool_input, channel_id, thread_ts, client)
+        return await _handle_media_generation(
+            tool_input,
+            channel_id,
+            thread_ts,
+            client,
+            db=db,
+            producer_ref=producer_ref,
+            producer_tool=tool_name,
+        )
     return f"Unknown custom tool: {tool_name}"
 
 
@@ -31,6 +43,10 @@ async def _handle_media_generation(
     channel_id: str,
     thread_ts: str,
     client: object,
+    *,
+    db: Database,
+    producer_ref: str,
+    producer_tool: str,
 ) -> str:
     """Execute a Python script that generates an image or video, then upload it."""
     script = str(tool_input.get("script", ""))
@@ -45,24 +61,22 @@ async def _handle_media_generation(
         return exec_result
 
     path = Path(output_path)
-    if not path.exists():
-        return f"Script completed but output file not found: {output_path}"
-
-    file_bytes = path.read_bytes()
-    if len(file_bytes) == 0:
-        return f"Output file is empty: {output_path}"
-
-    file_id = await upload_file_to_thread(
+    result = await register_and_upload_artifact(
         client,
+        db,
         channel_id,
         thread_ts,
-        file_bytes,
-        path.name,
+        output_path,
+        producer_kind="tool",
+        producer_ref=producer_ref,
+        producer_tool=producer_tool,
+        drive_url=str(tool_input.get("drive_url", "")) or None,
+        retention_state=str(tool_input.get("retention_state", "temporary")),
         initial_comment=description or f"Generated: `{path.name}`",
     )
-    if file_id:
-        return f"File uploaded successfully: {path.name} ({len(file_bytes)} bytes)"
-    return f"File generated at {output_path} but upload to Slack failed"
+    if result.status == "uploaded":
+        return f"File uploaded successfully: {path.name} (artifact {result.artifact_id})"
+    return f"Artifact {result.artifact_id} registered, but Slack upload did not complete: {result.error or result.status}"
 
 
 async def _run_script(script: str) -> str | None:

@@ -289,7 +289,17 @@ Ask the agent to create visuals:
 @Claude Bot create a bar chart comparing Python, Rust, and Go performance
 ```
 
-The agent writes and executes a matplotlib script, then uploads the image to the conversation.
+The agent writes and executes a matplotlib script, saves the image under
+`/tmp/`, and includes its literal absolute path in the final response. Before
+Slack delivery, the bot creates a durable artifact manifest containing the
+path, MIME type, byte size, SHA-256, producing message or tool, Slack delivery
+state, optional Google Drive link, and retention state. Missing, empty,
+unsupported, oversized, and failed uploads are retained as explicit manifest
+states and produce a warning in the Slack thread instead of failing silently.
+
+Repeated references to the same path and SHA-256 in one thread reuse the
+successful manifest and do not upload the same bytes twice. Artifact records
+are stored in the SQLite `artifacts` table alongside the conversation history.
 
 ## Development
 
