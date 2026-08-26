@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
+import signal
 import time
 import uuid
+from contextlib import suppress
+from pathlib import Path
 from typing import AsyncIterator
 
 import structlog
@@ -18,9 +22,8 @@ logger = structlog.get_logger()
 class CodexCliBackend:
     """Agent backend using the Codex CLI non-interactive runner.
 
-    Each Slack thread maps to an in-memory Codex conversation. Codex CLI's
-    persisted resume path is intentionally not required here; the bot keeps
-    enough recent turn history to give every `codex exec` invocation context.
+    Each Slack thread resumes its persisted Codex conversation. Recent in-memory
+    history is retained as a fallback when persisted resume state is unavailable.
     """
 
     HISTORY_LIMIT = 20
@@ -28,6 +31,7 @@ class CodexCliBackend:
     HISTORY_TRANSCRIPT_CHAR_LIMIT = 12000
     STDOUT_READ_CHUNK_SIZE = 65536
     STDOUT_LINE_BYTE_LIMIT = 4 * 1024 * 1024
+    ROLLOUT_POLL_INTERVAL = 0.2
     IDLE_TIMEOUT = 7 * 24 * 60 * 60
     _BENIGN_STDERR_PATTERNS = (
         "Reading additional input from stdin",
@@ -57,6 +61,7 @@ class CodexCliBackend:
         self._session_service_tier: dict[str, str] = {}
         self._history: dict[str, list[tuple[str, str]]] = {}
         self._codex_thread_ids: dict[str, str] = {}
+        self._rollout_paths: dict[str, Path] = {}
         self._processes: dict[str, asyncio.subprocess.Process] = {}
         self._last_active: dict[str, float] = {}
         self._cleanup_task: asyncio.Task[None] | None = None
@@ -95,18 +100,40 @@ class CodexCliBackend:
     async def interrupt(self, session_id: str) -> None:
         proc = self._processes.get(session_id)
         if proc and proc.returncode is None:
-            proc.terminate()
+            self._signal_process_group(proc, signal.SIGTERM)
             logger.info("codex_cli_backend.interrupted", session_id=session_id)
 
     async def _reset_client(self, session_id: str) -> None:
         proc = self._processes.pop(session_id, None)
         if proc and proc.returncode is None:
-            proc.terminate()
+            self._signal_process_group(proc, signal.SIGTERM)
             try:
                 await asyncio.wait_for(proc.wait(), timeout=2)
             except asyncio.TimeoutError:
-                proc.kill()
+                self._signal_process_group(proc, signal.SIGKILL)
                 await proc.wait()
+            else:
+                # The Codex parent may exit before a foreground shell child.
+                # Kill any descendants still in this turn's isolated group.
+                self._signal_process_group(proc, signal.SIGKILL)
+
+    @staticmethod
+    def _signal_process_group(proc: asyncio.subprocess.Process, sig: signal.Signals) -> None:
+        """Signal one isolated Codex turn and all foreground descendants."""
+        pid = getattr(proc, "pid", None)
+        if isinstance(pid, int):
+            try:
+                os.killpg(pid, sig)
+                return
+            except ProcessLookupError:
+                return
+            except PermissionError:
+                logger.warning("codex_cli_backend.process_group_signal_denied", pid=pid, signal=sig.name)
+        if proc.returncode is None:
+            if sig == signal.SIGKILL:
+                proc.kill()
+            else:
+                proc.terminate()
 
     async def shutdown(self) -> None:
         for sid in list(self._processes.keys()):
@@ -122,74 +149,168 @@ class CodexCliBackend:
             yield SessionEvent(type=EventType.ERROR, error_message=f"Codex CLI not found: {self.codex_bin}")
             return
 
-        prompt = self._build_prompt(session_id, content)
-        args = self._build_args(session_id, prompt)
-        assistant_text_parts: list[str] = []
-        stderr_parts: list[str] = []
-        codex_error_parts: list[str] = []
-
         try:
-            proc = await asyncio.create_subprocess_exec(
-                codex_path,
-                *args,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            self._processes[session_id] = proc
+            resume_thread_id = self._codex_thread_ids.get(session_id)
+            for attempt in range(2):
+                prompt = content if resume_thread_id else self._build_prompt(session_id, content)
+                args = self._build_args(session_id, prompt, resume_thread_id=resume_thread_id)
+                assistant_text_parts: list[str] = []
+                stderr_parts: list[str] = []
+                codex_error_parts: list[str] = []
+                cwd = self._session_cwd.get(session_id) or self.default_cwd
 
-            if proc.stdout is None:
-                yield SessionEvent(type=EventType.ERROR, error_message="Codex CLI stdout unavailable")
-                return
+                proc = await asyncio.create_subprocess_exec(
+                    codex_path,
+                    *args,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    cwd=cwd if resume_thread_id else None,
+                    start_new_session=True,
+                )
+                self._processes[session_id] = proc
 
-            stderr_task = asyncio.create_task(self._read_stderr(proc, stderr_parts))
-            try:
-                async for line in self._iter_stdout_lines(proc.stdout):
-                    if not line:
-                        continue
-                    event = self._parse_json_event(session_id, line, codex_error_parts)
-                    if event is None:
-                        continue
-                    if event.type == EventType.TEXT:
-                        assistant_text_parts.append(event.text)
-                    yield event
+                stderr_task: asyncio.Task[None] | None = None
+                stdout_task: asyncio.Task[None] | None = None
+                rollout_task: asyncio.Task[None] | None = None
+                rollout_stop = asyncio.Event()
+                event_queue: asyncio.Queue[tuple[str, str | SessionEvent]] = asyncio.Queue()
+                rollout_start_offset = self._rollout_offset(resume_thread_id) if resume_thread_id else 0
+                emitted_texts: set[str] = set()
+                try:
+                    if proc.stdout is None:
+                        yield SessionEvent(type=EventType.ERROR, error_message="Codex CLI stdout unavailable")
+                        return
 
-                return_code = await proc.wait()
-                await stderr_task
-            finally:
-                self._processes.pop(session_id, None)
+                    stderr_task = asyncio.create_task(self._read_stderr(proc, stderr_parts))
+                    stdout_task = asyncio.create_task(self._pump_stdout(proc.stdout, event_queue))
+                    if resume_thread_id:
+                        rollout_task = asyncio.create_task(
+                            self._watch_rollout_subturns(
+                                resume_thread_id,
+                                rollout_start_offset,
+                                event_queue,
+                                rollout_stop,
+                            )
+                        )
 
-            assistant_text = "\n\n".join(part for part in assistant_text_parts if part).strip()
-            if assistant_text:
-                self._history.setdefault(session_id, []).append(("assistant", assistant_text))
-                self._trim_history(session_id)
-                if return_code != 0:
+                    stdout_done = False
+                    rollout_done = rollout_task is None
+                    while not (stdout_done and rollout_done):
+                        source, payload = await event_queue.get()
+                        if source == "stdout_done":
+                            stdout_done = True
+                            rollout_stop.set()
+                            continue
+                        if source == "rollout_done":
+                            rollout_done = True
+                            continue
+                        if source == "rollout_event":
+                            if not isinstance(payload, SessionEvent):
+                                continue
+                            if payload.type == EventType.TEXT:
+                                if payload.text in emitted_texts:
+                                    continue
+                                emitted_texts.add(payload.text)
+                                assistant_text_parts.append(payload.text)
+                            if payload.type == EventType.SUBTURN_END and proc.returncode is None:
+                                # A completed Codex subturn is the Slack turn boundary.  Goal-mode
+                                # continuations must return through the coordinator so ongoing work
+                                # becomes a persisted POLL_START instead of monopolizing the thread.
+                                logger.info(
+                                    "codex_cli_backend.yielding_after_subturn",
+                                    session_id=session_id,
+                                )
+                                self._signal_process_group(proc, signal.SIGTERM)
+                                rollout_stop.set()
+                            yield payload
+                            continue
+                        if source != "stdout" or not isinstance(payload, str) or not payload:
+                            continue
+
+                        discovered_thread_id = self._thread_id_from_json_event(payload)
+                        if discovered_thread_id and rollout_task is None:
+                            rollout_done = False
+                            rollout_task = asyncio.create_task(
+                                self._watch_rollout_subturns(
+                                    discovered_thread_id,
+                                    0,
+                                    event_queue,
+                                    rollout_stop,
+                                )
+                            )
+
+                        event = self._parse_json_event(session_id, payload, codex_error_parts)
+                        if event is None:
+                            continue
+                        if event.type == EventType.TEXT:
+                            if event.text in emitted_texts:
+                                continue
+                            emitted_texts.add(event.text)
+                            assistant_text_parts.append(event.text)
+                        yield event
+
+                    return_code = await proc.wait()
+                    await stderr_task
+                finally:
+                    rollout_stop.set()
+                    for task in (stdout_task, rollout_task):
+                        if task is not None and not task.done():
+                            task.cancel()
+                    for task in (stdout_task, rollout_task):
+                        if task is not None:
+                            with suppress(asyncio.CancelledError):
+                                await task
+                    # This turn owns the subprocess, including cancellation cleanup.
+                    # _reset_client() waits briefly and escalates to SIGKILL if needed.
+                    await self._reset_client(session_id)
+                    if stderr_task is not None:
+                        with suppress(asyncio.CancelledError):
+                            await stderr_task
+
+                assistant_text = "\n\n".join(part for part in assistant_text_parts if part).strip()
+                if assistant_text:
+                    self._history.setdefault(session_id, []).append(("assistant", assistant_text))
+                    self._trim_history(session_id)
+                    if return_code != 0:
+                        logger.warning(
+                            "codex_cli_backend.nonzero_exit_after_text",
+                            session_id=session_id,
+                            return_code=return_code,
+                            stderr=self._meaningful_stderr(stderr_parts)[-1000:],
+                        )
+                    yield SessionEvent(type=EventType.TURN_END, is_final=True)
+                    return
+
+                if return_code != 0 and resume_thread_id and attempt == 0:
                     logger.warning(
-                        "codex_cli_backend.nonzero_exit_after_text",
+                        "codex_cli_backend.resume_failed_retrying_fresh",
+                        session_id=session_id,
+                        codex_thread_id=resume_thread_id,
+                        return_code=return_code,
+                    )
+                    self._codex_thread_ids.pop(session_id, None)
+                    resume_thread_id = None
+                    continue
+
+                if return_code != 0:
+                    stderr = self._meaningful_stderr(stderr_parts)
+                    detail = "\n".join(part for part in [*codex_error_parts, stderr] if part).strip()
+                    logger.warning(
+                        "codex_cli_backend.nonzero_exit_without_text",
                         session_id=session_id,
                         return_code=return_code,
-                        stderr=self._meaningful_stderr(stderr_parts)[-1000:],
+                        codex_errors=codex_error_parts[-5:],
+                        stderr=stderr[-1000:],
                     )
+                    msg = f"Codex CLI exited with code {return_code}"
+                    if detail:
+                        msg = f"{msg}: {detail[-2000:]}"
+                    yield SessionEvent(type=EventType.ERROR, error_message=msg)
+                    return
+
                 yield SessionEvent(type=EventType.TURN_END, is_final=True)
                 return
-
-            if return_code != 0:
-                stderr = self._meaningful_stderr(stderr_parts)
-                detail = "\n".join(part for part in [*codex_error_parts, stderr] if part).strip()
-                logger.warning(
-                    "codex_cli_backend.nonzero_exit_without_text",
-                    session_id=session_id,
-                    return_code=return_code,
-                    codex_errors=codex_error_parts[-5:],
-                    stderr=stderr[-1000:],
-                )
-                msg = f"Codex CLI exited with code {return_code}"
-                if detail:
-                    msg = f"{msg}: {detail[-2000:]}"
-                yield SessionEvent(type=EventType.ERROR, error_message=msg)
-                return
-
-            yield SessionEvent(type=EventType.TURN_END, is_final=True)
 
         except Exception as e:
             logger.exception("codex_cli_backend.send_error", session_id=session_id)
@@ -204,13 +325,16 @@ class CodexCliBackend:
     ) -> AsyncIterator[SessionEvent]:
         yield SessionEvent(type=EventType.TURN_END, is_final=True)
 
-    def _build_args(self, session_id: str, prompt: str) -> list[str]:
-        args = ["exec", "--json", "--skip-git-repo-check"]
+    def _build_args(self, session_id: str, prompt: str, *, resume_thread_id: str | None = None) -> list[str]:
+        args = ["exec"]
+        if resume_thread_id:
+            args.append("resume")
+        args.extend(["--json", "--skip-git-repo-check"])
         if self.bypass_approvals_and_sandbox:
             args.append("--dangerously-bypass-approvals-and-sandbox")
 
         cwd = self._session_cwd.get(session_id) or self.default_cwd
-        if cwd:
+        if cwd and not resume_thread_id:
             args.extend(["-C", cwd])
 
         model = self._session_model.get(session_id) or self.model
@@ -225,8 +349,123 @@ class CodexCliBackend:
         if service_tier:
             args.extend(["-c", f'service_tier="{service_tier}"'])
 
+        if resume_thread_id:
+            args.append(resume_thread_id)
         args.append(prompt)
         return args
+
+    async def _pump_stdout(
+        self,
+        reader: asyncio.StreamReader,
+        event_queue: asyncio.Queue[tuple[str, str | SessionEvent]],
+    ) -> None:
+        try:
+            async for line in self._iter_stdout_lines(reader):
+                await event_queue.put(("stdout", line))
+        finally:
+            await event_queue.put(("stdout_done", ""))
+
+    def _codex_home(self) -> Path:
+        configured = os.environ.get("CODEX_HOME")
+        return Path(configured).expanduser() if configured else Path.home() / ".codex"
+
+    def _find_rollout_path(self, thread_id: str) -> Path | None:
+        cached = self._rollout_paths.get(thread_id)
+        if cached is not None and cached.is_file():
+            return cached
+
+        sessions_dir = self._codex_home() / "sessions"
+        if not sessions_dir.is_dir():
+            return None
+        candidates = list(sessions_dir.rglob(f"rollout-*-{thread_id}.jsonl"))
+        if not candidates:
+            return None
+        path = max(candidates, key=lambda candidate: candidate.stat().st_mtime_ns)
+        self._rollout_paths[thread_id] = path
+        return path
+
+    def _rollout_offset(self, thread_id: str | None) -> int:
+        if not thread_id:
+            return 0
+        path = self._find_rollout_path(thread_id)
+        if path is None:
+            return 0
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+
+    @staticmethod
+    def _thread_id_from_json_event(line: str) -> str:
+        if '"type":"thread.started"' not in line:
+            return ""
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError:
+            return ""
+        if payload.get("type") != "thread.started":
+            return ""
+        return str(payload.get("thread_id", ""))
+
+    @staticmethod
+    def _parse_rollout_checkpoint(line: str) -> tuple[str, str] | None:
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            return None
+        if record.get("type") != "event_msg":
+            return None
+        payload = record.get("payload")
+        if not isinstance(payload, dict):
+            return None
+        payload_type = payload.get("type")
+        if payload_type == "agent_message" and payload.get("phase") == "final_answer":
+            text = str(payload.get("message", "")).strip()
+            return ("final_answer", text) if text else None
+        if payload_type == "task_complete":
+            return ("task_complete", "")
+        return None
+
+    async def _watch_rollout_subturns(
+        self,
+        thread_id: str,
+        start_offset: int,
+        event_queue: asyncio.Queue[tuple[str, str | SessionEvent]],
+        stop_event: asyncio.Event,
+    ) -> None:
+        pending_final = ""
+        try:
+            path = self._find_rollout_path(thread_id)
+            while path is None and not stop_event.is_set():
+                await asyncio.sleep(self.ROLLOUT_POLL_INTERVAL)
+                path = self._find_rollout_path(thread_id)
+            if path is None:
+                return
+
+            with path.open(encoding="utf-8", errors="replace") as rollout:
+                rollout.seek(start_offset)
+                while True:
+                    line = rollout.readline()
+                    if not line:
+                        if stop_event.is_set():
+                            return
+                        await asyncio.sleep(self.ROLLOUT_POLL_INTERVAL)
+                        continue
+
+                    checkpoint = self._parse_rollout_checkpoint(line)
+                    if checkpoint is None:
+                        continue
+                    kind, text = checkpoint
+                    if kind == "final_answer":
+                        pending_final = text
+                    elif kind == "task_complete" and pending_final:
+                        await event_queue.put(("rollout_event", SessionEvent(type=EventType.TEXT, text=pending_final)))
+                        await event_queue.put(("rollout_event", SessionEvent(type=EventType.SUBTURN_END)))
+                        pending_final = ""
+        except OSError:
+            logger.warning("codex_cli_backend.rollout_watch_failed", thread_id=thread_id)
+        finally:
+            await event_queue.put(("rollout_done", ""))
 
     async def _iter_stdout_lines(self, reader: asyncio.StreamReader) -> AsyncIterator[str]:
         buffer = bytearray()
@@ -385,8 +624,11 @@ class CodexCliBackend:
     async def _read_stderr(self, proc: asyncio.subprocess.Process, stderr_parts: list[str]) -> None:
         if proc.stderr is None:
             return
-        async for raw_line in proc.stderr:
-            line = raw_line.decode(errors="replace").strip()
+        # StreamReader's async line iterator uses readline(), whose default
+        # 64 KiB limit raises LimitOverrunError on long Codex diagnostics.
+        # Reuse the chunked reader so stderr cannot fail an otherwise
+        # successful turn merely because one diagnostic line is large.
+        async for line in self._iter_stdout_lines(proc.stderr):
             if line:
                 stderr_parts.append(line)
                 logger.debug("codex_cli_backend.stderr", line=line[:500])

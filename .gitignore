@@ -26,5 +26,16 @@ docs/
 htmlcov/
 .coverage
 
+# Local experiments and generated agent artifacts
+/.codex-artifacts/
+/.codex-tmp*/
+/.codex_rsync/
+/artifacts/
+/codex-artifacts/
+/runs/
+/scratch/
+/videos/
+/wandb/
+
 *.log
 .DS_Store

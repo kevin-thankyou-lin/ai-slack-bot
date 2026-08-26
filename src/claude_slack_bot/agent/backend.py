@@ -12,6 +12,7 @@ class EventType(Enum):
     TOOL_USE = "tool_use"
     TOOL_CONFIRMATION_NEEDED = "tool_confirmation_needed"
     TOOL_RESULT = "tool_result"
+    SUBTURN_END = "subturn_end"
     TURN_END = "turn_end"
     ERROR = "error"
 

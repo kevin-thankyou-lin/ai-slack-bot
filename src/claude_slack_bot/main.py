@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 
 import structlog
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
@@ -8,6 +9,7 @@ from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from .agent.backend import AgentBackend
 from .agent.claude_code import ClaudeCodeBackend
 from .agent.codex_cli import CodexCliBackend
+from .agent.cursor_sdk import CursorSdkBackend, cleanup_stale_cursor_bridges
 from .agent.router import BackendRouter
 from .config import Settings
 from .core.coordinator import ThreadCoordinator
@@ -29,7 +31,7 @@ def touch_watchdog() -> None:
     watchdog.touch()
 
 
-def _create_backend(settings: Settings) -> AgentBackend:
+def _create_backend(settings: Settings) -> BackendRouter:
     """Create all configured local backends and route per Slack thread."""
     backends: dict[str, AgentBackend] = {
         "claude-code": ClaudeCodeBackend(
@@ -44,6 +46,11 @@ def _create_backend(settings: Settings) -> AgentBackend:
             service_tier=settings.codex_service_tier or None,
             codex_bin=settings.codex_bin,
             bypass_approvals_and_sandbox=settings.codex_bypass_approvals_and_sandbox,
+        ),
+        "cursor": CursorSdkBackend(
+            api_key=settings.cursor_api_key,
+            model=settings.cursor_model,
+            cwd=settings.cwd or None,
         ),
     }
 
@@ -88,8 +95,13 @@ async def main() -> None:
         backend=settings.default_backend,
         model=settings.default_model,
         codex_model=settings.codex_model,
+        cursor_model=settings.cursor_model,
         effort=settings.effort,
     )
+
+    cleaned_bridges = cleanup_stale_cursor_bridges()
+    if cleaned_bridges:
+        logger.info("bot.cleaned_stale_cursor_bridges", count=cleaned_bridges)
 
     # Initialize database
     db = Database(settings.db_path)
@@ -107,7 +119,7 @@ async def main() -> None:
 
     # Add middleware that touches the watchdog on every event
     @app.middleware
-    async def watchdog_middleware(body: object, next: object) -> None:
+    async def watchdog_middleware(body: object, next: Callable[[], Awaitable[None]]) -> None:
         watchdog.touch()
         await next()
 
@@ -117,10 +129,14 @@ async def main() -> None:
     await coordinator.restore_polls(app.client)
 
     # Start watchdog in background
-    _wd = asyncio.create_task(_watchdog())  # noqa: RUF006
+    _wd = asyncio.create_task(_watchdog())
 
     logger.info("bot.ready", msg="Claude Slack Bot is running. Watchdog active.")
-    await handler.start_async()
+    try:
+        await handler.start_async()
+    finally:
+        await backend.shutdown()
+        _wd.cancel()
 
 
 def run() -> None:

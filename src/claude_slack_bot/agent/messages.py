@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import uuid
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, cast
 
 import anthropic
 import structlog
@@ -138,8 +138,8 @@ class MessagesBackend:
                 model=self.model,
                 max_tokens=4096,
                 system=system_prompt,
-                messages=messages,
-                tools=MESSAGES_TOOLS,
+                messages=cast(Any, messages),
+                tools=cast(Any, MESSAGES_TOOLS),
             )
         except anthropic.APIError as e:
             yield SessionEvent(type=EventType.ERROR, error_message=str(e))

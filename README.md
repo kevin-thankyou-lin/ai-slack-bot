@@ -144,9 +144,11 @@ Optional settings:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `DEFAULT_BACKEND` | `codex` | `codex`, `claude-code`, `messages` (API), or `managed` (beta) |
-| `DEFAULT_MODEL` | `claude-opus-4-7` | Claude model for `claude-code` / Messages |
+| `DEFAULT_BACKEND` | `codex` | `codex`, `claude-code`, `cursor`, `messages` (API), or `managed` (beta) |
+| `DEFAULT_MODEL` | `claude-opus-5` | Claude model for `claude-code` / Messages |
 | `CODEX_MODEL` | `gpt-5.6-sol` | Codex model for `codex` threads |
+| `CURSOR_MODEL` | `composer-2.5` | Cursor model for `cursor` threads |
+| `CURSOR_API_KEY` | — | Cursor user or team service-account API key |
 | `EFFORT` | `high` | Reasoning effort: `low`, `medium`, `high`, `xhigh`, or `max` |
 | `CODEX_SERVICE_TIER` | `fast` | Codex service tier; set empty to disable fast mode |
 | `CODEX_BIN` | `codex` | Codex CLI executable |
@@ -289,7 +291,17 @@ Ask the agent to create visuals:
 @Claude Bot create a bar chart comparing Python, Rust, and Go performance
 ```
 
-The agent writes and executes a matplotlib script, then uploads the image to the conversation.
+The agent writes and executes a matplotlib script, saves the image under
+`/tmp/`, and includes the literal absolute path in its final response. Before
+Slack delivery, the bot creates a durable artifact manifest containing the
+path, MIME type, byte size, SHA-256, producing message or tool, Slack delivery
+state, optional Google Drive link, and retention state. Missing, empty,
+unsupported, oversized, and failed uploads are retained as explicit manifest
+states and produce a warning in the Slack thread instead of failing silently.
+
+Repeated references to the same path and SHA-256 in one thread reuse the
+successful manifest and do not upload the same bytes twice. Artifact records
+are stored in the SQLite `artifacts` table alongside the conversation history.
 
 ## Development
 

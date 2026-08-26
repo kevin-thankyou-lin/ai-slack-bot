@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import suppress
+from unittest.mock import AsyncMock, patch
+
 import pytest
 
 from claude_slack_bot.core.coordinator import (
@@ -12,7 +16,11 @@ from claude_slack_bot.core.coordinator import (
     _parse_eta_minutes,
     _pick_poll_interval,
     _StreamBuffer,
+    has_poll_complete,
 )
+from claude_slack_bot.db import queries
+from claude_slack_bot.db.database import Database
+from claude_slack_bot.db.models import Poll
 
 
 class _FakeCoord:
@@ -31,7 +39,7 @@ class _FakeCoord:
 class _ModelBackend:
     def default_model_for_backend(self, backend_type: str) -> str:
         return {
-            "claude-code": "claude-opus-4-7",
+            "claude-code": "claude-opus-5",
             "codex": "gpt-5.4",
         }[backend_type]
 
@@ -40,13 +48,14 @@ def test_model_name_aliases() -> None:
     coord = ThreadCoordinator(_ModelBackend(), None)
 
     assert coord._normalize_model_name("gpt5.4") == "gpt-5.4"
+    assert coord._normalize_model_name("opus5") == "claude-opus-5"
 
 
 def test_model_for_backend_uses_backend_default_for_incompatible_model() -> None:
     coord = ThreadCoordinator(_ModelBackend(), None)
 
-    assert coord._model_for_backend("codex", "claude-opus-4-7") == "gpt-5.4"
-    assert coord._model_for_backend("claude-code", "gpt-5.4") == "claude-opus-4-7"
+    assert coord._model_for_backend("codex", "claude-opus-5") == "gpt-5.4"
+    assert coord._model_for_backend("claude-code", "gpt-5.4") == "claude-opus-5"
 
 
 # ── _parse_eta_minutes ────────────────────────────────────────────────────────
@@ -159,6 +168,24 @@ def test_find_eta_ignores_past_tense_25_min_in() -> None:
     assert hit is None
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "```text\nmay edit /worktree/foo\nexpires in 30 minutes\n```",
+        "A capability may say `expires in 30 minutes`.",
+    ],
+)
+def test_find_eta_ignores_code_examples(text: str) -> None:
+    assert _find_earliest_eta(text) is None
+
+
+def test_find_eta_still_detects_prose_after_code_example() -> None:
+    text = "`expires in 30 minutes` is an example. The real build should finish in about 2 hours."
+    hit = _find_earliest_eta(text)
+    assert hit is not None
+    assert hit[0] == 120
+
+
 # ── _extract_poll_request (integration) ───────────────────────────────────────
 
 
@@ -166,6 +193,18 @@ def test_extract_explicit_poll_start_wins() -> None:
     text = "POLL_START: 10m check log\nFirst JSONs in ~15 min"
     result = _FakeCoord().extract(text)
     assert result == (10, "m", "check log")
+
+
+def test_extract_strips_sentinel_from_pending_delta_buffer() -> None:
+    coord = _FakeCoord()
+    buf = _StreamBuffer("t1", None, None, emit_deltas=True)
+    buf._text = "Launched the run.\nPOLL_START: 10m check log"
+    buf._pending_delta_text = "POLL_START: 10m check log"
+    result = coord._fn(coord, buf)
+    assert result == (10, "m", "check log")
+    # Sentinel must not leak into the finalize() post in text-delta mode
+    assert "POLL_START" not in buf._pending_delta_text
+    assert buf._text == "Launched the run."
 
 
 def test_extract_auto_poll_from_eta() -> None:
@@ -221,6 +260,49 @@ def test_extract_returns_none_on_plain_answer() -> None:
     assert result is None
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Polling continues; no POLL_COMPLETE yet.",
+        "Do not emit POLL_COMPLETE until all lanes finish.",
+        "The token is `POLL_COMPLETE`.",
+    ],
+)
+def test_poll_complete_requires_standalone_control_line(text: str) -> None:
+    assert not has_poll_complete(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "POLL_COMPLETE",
+        "Status is final.\nPOLL_COMPLETE",
+        "  poll_complete  \n",
+    ],
+)
+def test_poll_complete_accepts_standalone_control_line(text: str) -> None:
+    assert has_poll_complete(text)
+
+
+def test_extract_standalone_completion_wins_over_monitoring_prose() -> None:
+    text = "Monitoring was active, but everything is now done.\nPOLL_COMPLETE"
+    assert _FakeCoord().extract(text) is None
+
+
+def test_extract_quoted_incident_continues_despite_completed_subtasks() -> None:
+    text = (
+        "Monitoring is active; recovery is progressing.\n"
+        "EXP-0125: 7/12 replacement trainers running.\n"
+        "EXP-0126 Can: acceptance complete, 8/8 artifacts.\n"
+        "Polling continues; no POLL_COMPLETE yet."
+    )
+    result = _FakeCoord().extract(text)
+    assert result is not None
+    amount, unit, prompt = result
+    assert (amount, unit) == (ONGOING_POLL_INTERVAL_MIN, "m")
+    assert "explicitly reported as still active" in prompt
+
+
 # ── ongoing-work fallback (no ETA, no explicit promise) ───────────────────────
 
 
@@ -267,3 +349,86 @@ def test_extract_eta_wins_over_ongoing() -> None:
     assert amount == 5
     # Prompt should reference the predicted ETA
     assert "~20 minutes" in prompt or "~20" in prompt
+
+
+# ── direct conversational poll commands ─────────────────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["keep polling", "continue poling", "keep poliing", "resume polling and fix stalls"])
+async def test_conversational_poll_request_starts_scheduler_directly(
+    text: str,
+    db: Database,
+    mock_say: AsyncMock,
+    mock_client: AsyncMock,
+) -> None:
+    coordinator = ThreadCoordinator(AsyncMock(), db)
+    with patch.object(coordinator, "_start_poll_task", new=AsyncMock()) as start_poll:
+        await coordinator.handle_user_message("t1", "C1", text, mock_say, mock_client, user_id="U1")
+
+    start_poll.assert_awaited_once()
+    assert start_poll.await_args is not None
+    args = start_poll.await_args.args
+    assert args[:2] == ("t1", "C1")
+    assert (args[3], args[4]) == (ONGOING_POLL_INTERVAL_MIN, "m")
+    assert "POLL_COMPLETE on its own line" in args[2]
+    if "fix stalls" in text:
+        assert "fix stalls" in args[2]
+
+
+@pytest.mark.asyncio
+async def test_conversational_poll_request_preserves_existing_poll(
+    db: Database,
+    mock_say: AsyncMock,
+    mock_client: AsyncMock,
+) -> None:
+    coordinator = ThreadCoordinator(AsyncMock(), db)
+
+    async def _block() -> None:
+        await asyncio.Event().wait()
+
+    existing = asyncio.create_task(_block())
+    coordinator._polls["t1"] = existing
+    try:
+        with patch.object(coordinator, "_start_poll_task", new=AsyncMock()) as start_poll:
+            await coordinator.handle_user_message("t1", "C1", "keep polling", mock_say, mock_client, user_id="U1")
+
+        start_poll.assert_not_awaited()
+        mock_say.assert_awaited_once_with(
+            text=":repeat: Poll already active — monitoring continues.",
+            thread_ts="t1",
+        )
+    finally:
+        existing.cancel()
+        with suppress(asyncio.CancelledError):
+            await existing
+
+
+@pytest.mark.asyncio
+async def test_poll_status_reports_persisted_active_poll(
+    db: Database,
+    mock_say: AsyncMock,
+    mock_client: AsyncMock,
+) -> None:
+    coordinator = ThreadCoordinator(AsyncMock(), db)
+
+    async def _block() -> None:
+        await asyncio.Event().wait()
+
+    existing = asyncio.create_task(_block())
+    coordinator._polls["t1"] = existing
+    async with db._connect() as conn:
+        await queries.upsert_poll(
+            conn,
+            Poll(thread_ts="t1", channel_id="C1", prompt="check recovery", interval_secs=300, user_id="U1"),
+        )
+    try:
+        await coordinator.handle_user_message("t1", "C1", "poll status", mock_say, mock_client, user_id="U1")
+        mock_say.assert_awaited_once_with(
+            text=":repeat: Poll active — every 300s: `check recovery`",
+            thread_ts="t1",
+        )
+    finally:
+        existing.cancel()
+        with suppress(asyncio.CancelledError):
+            await existing

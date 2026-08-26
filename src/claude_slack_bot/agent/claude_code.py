@@ -6,17 +6,23 @@ import uuid
 from typing import AsyncIterator
 
 import structlog
-from claude_code_sdk import (
-    ClaudeCodeOptions,
+from claude_agent_sdk import (
+    AssistantMessage,
+    ClaudeAgentOptions,
     ClaudeSDKClient,
     ResultMessage,
+    StreamEvent,
+    TextBlock,
 )
-from claude_code_sdk.types import StreamEvent
 
 from .backend import EventType, SessionEvent
 from .prompts import SYSTEM_PROMPT
 
 logger = structlog.get_logger()
+
+# Image tool results are base64-encoded twice in Claude Code's JSONL event, so
+# allow a bounded image-sized event instead of the SDK's 1 MiB default.
+CLAUDE_SDK_MAX_BUFFER_SIZE = 16 * 1024 * 1024
 
 # Pre-approve all built-in tools so no permission prompts are needed.
 # This is more reliable than can_use_tool callback which has a bug
@@ -49,7 +55,7 @@ class ClaudeCodeBackend:
     def __init__(
         self,
         *,
-        model: str = "claude-opus-4-7",
+        model: str = "claude-opus-5",
         max_turns: int | None = None,
         cwd: str | None = None,
         effort: str | None = "high",
@@ -62,6 +68,9 @@ class ClaudeCodeBackend:
 
         # One SDK client per session (thread)
         self._clients: dict[str, ClaudeSDKClient] = {}
+        # The task that connected each client. AnyIO task groups must be closed
+        # by this same task, so other control handlers can only defer cleanup.
+        self._client_tasks: dict[str, asyncio.Task[object]] = {}
         # session_id -> cwd
         self._session_cwd: dict[str, str] = {}
         # session_id -> model override
@@ -90,21 +99,22 @@ class ClaudeCodeBackend:
     async def _connect_client(self, session_id: str, cwd: str | None, cc_session_id: str | None) -> ClaudeSDKClient:
         """Connect an SDK client, falling back to a fresh session if resume fails."""
 
-        def _make_opts(resume: str | None) -> ClaudeCodeOptions:
+        def _make_opts(resume: str | None) -> ClaudeAgentOptions:
             effective_model = self._session_model.get(session_id) or self.model
             effective_effort = self._session_effort.get(session_id) or self.effort
             extra_args: dict[str, str | None] = {}
             if effective_effort:
                 extra_args["effort"] = effective_effort
-            return ClaudeCodeOptions(
+            return ClaudeAgentOptions(
                 model=effective_model,
                 max_turns=self.max_turns,
-                append_system_prompt=SYSTEM_PROMPT,
+                system_prompt={"type": "preset", "preset": "claude_code", "append": SYSTEM_PROMPT},
                 allowed_tools=ALL_TOOLS,
                 include_partial_messages=True,
                 cwd=cwd,
                 resume=resume,
                 extra_args=extra_args,
+                max_buffer_size=CLAUDE_SDK_MAX_BUFFER_SIZE,
             )
 
         client = ClaudeSDKClient(_make_opts(cc_session_id))
@@ -173,7 +183,7 @@ class ClaudeCodeBackend:
         """Interrupt the running query for a session."""
         client = self._clients.get(session_id)
         if client:
-            client.interrupt()
+            await client.interrupt()
             logger.info("claude_code_backend.interrupted", session_id=session_id)
 
     def _start_cleanup_loop(self) -> None:
@@ -199,6 +209,9 @@ class ClaudeCodeBackend:
         """Send a message. Each session has its own client — fully parallel, no cross-talk."""
         self._start_cleanup_loop()
         self._last_active[session_id] = time.monotonic()
+        owner_task = asyncio.current_task()
+        if owner_task is not None:
+            self._client_tasks[session_id] = owner_task
         try:
             client = await self._get_client(session_id)
 
@@ -215,6 +228,14 @@ class ClaudeCodeBackend:
                     if delta_text:
                         got_deltas = True
                         yield SessionEvent(type=EventType.TEXT_DELTA, text=delta_text)
+                elif isinstance(msg, AssistantMessage):
+                    # Complete text blocks are the authoritative record. Partial
+                    # deltas can be missing for some segments of a multi-part turn
+                    # (text -> tool -> text); yield each block as TEXT and let the
+                    # stream buffer dedupe against text already streamed as deltas.
+                    for block in msg.content:
+                        if isinstance(block, TextBlock) and block.text:
+                            yield SessionEvent(type=EventType.TEXT, text=block.text)
                 elif isinstance(msg, ResultMessage):
                     if msg.session_id:
                         self._cc_session_ids[session_id] = msg.session_id
@@ -230,7 +251,12 @@ class ClaudeCodeBackend:
         except Exception as e:
             logger.exception("claude_code_backend.send_error", session_id=session_id)
             yield SessionEvent(type=EventType.ERROR, error_message=str(e))
+        finally:
+            # The SDK's AnyIO task group was entered in this turn task. Closing
+            # it here avoids cross-task cancel-scope errors from control handlers.
             await self._reset_client(session_id)
+            if self._client_tasks.get(session_id) is owner_task:
+                self._client_tasks.pop(session_id, None)
 
     async def send_tool_result(self, session_id: str, tool_use_id: str, result: str) -> AsyncIterator[SessionEvent]:
         yield SessionEvent(type=EventType.TURN_END, is_final=True)
@@ -262,6 +288,10 @@ class ClaudeCodeBackend:
         return ""
 
     async def _reset_client(self, session_id: str) -> None:
+        owner_task = self._client_tasks.get(session_id)
+        if owner_task is not None and owner_task is not asyncio.current_task() and not owner_task.done():
+            logger.info("claude_code_backend.reset_deferred", session_id=session_id)
+            return
         client = self._clients.pop(session_id, None)
         if client is not None:
             try:

@@ -4,7 +4,7 @@ import json
 
 import aiosqlite
 
-from .models import Message, PendingConfirmation, Poll, Thread
+from .models import Artifact, Message, PendingConfirmation, Poll, Thread
 
 # ── Threads ────────────────────────────────────────────────────────────────────
 
@@ -149,6 +149,131 @@ async def get_message_count(db: aiosqlite.Connection, thread_ts: str) -> int:
 
 
 # ── Polls ─────────────────────────────────────────────────────────────────────
+
+
+# Artifact manifests
+
+
+def _artifact_from_row(row: aiosqlite.Row) -> Artifact:
+    return Artifact(
+        id=row["id"],
+        artifact_id=row["artifact_id"],
+        thread_ts=row["thread_ts"],
+        channel_id=row["channel_id"],
+        path=row["path"],
+        filename=row["filename"],
+        media_type=row["media_type"],
+        size_bytes=row["size_bytes"],
+        sha256=row["sha256"],
+        producer_kind=row["producer_kind"],
+        producer_ref=row["producer_ref"],
+        producer_tool=row["producer_tool"],
+        slack_status=row["slack_status"],
+        slack_file_id=row["slack_file_id"],
+        slack_error=row["slack_error"],
+        drive_url=row["drive_url"],
+        retention_state=row["retention_state"],
+    )
+
+
+async def add_artifact(db: aiosqlite.Connection, artifact: Artifact) -> Artifact:
+    async with db.execute(
+        """INSERT INTO artifacts (
+               artifact_id, thread_ts, channel_id, path, filename, media_type,
+               size_bytes, sha256, producer_kind, producer_ref, producer_tool,
+               slack_status, slack_file_id, slack_error, drive_url, retention_state
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            artifact.artifact_id,
+            artifact.thread_ts,
+            artifact.channel_id,
+            artifact.path,
+            artifact.filename,
+            artifact.media_type,
+            artifact.size_bytes,
+            artifact.sha256,
+            artifact.producer_kind,
+            artifact.producer_ref,
+            artifact.producer_tool,
+            artifact.slack_status,
+            artifact.slack_file_id,
+            artifact.slack_error,
+            artifact.drive_url,
+            artifact.retention_state,
+        ),
+    ) as cur:
+        artifact.id = cur.lastrowid or 0
+    await db.commit()
+    return artifact
+
+
+async def get_artifact(db: aiosqlite.Connection, artifact_id: str) -> Artifact | None:
+    db.row_factory = aiosqlite.Row
+    async with db.execute("SELECT * FROM artifacts WHERE artifact_id = ?", (artifact_id,)) as cur:
+        row = await cur.fetchone()
+    return _artifact_from_row(row) if row is not None else None
+
+
+async def find_artifact_by_content(
+    db: aiosqlite.Connection,
+    thread_ts: str,
+    path: str,
+    sha256: str,
+) -> Artifact | None:
+    db.row_factory = aiosqlite.Row
+    async with db.execute(
+        """SELECT * FROM artifacts
+           WHERE thread_ts = ? AND path = ? AND sha256 = ?
+           ORDER BY id DESC LIMIT 1""",
+        (thread_ts, path, sha256),
+    ) as cur:
+        row = await cur.fetchone()
+    return _artifact_from_row(row) if row is not None else None
+
+
+async def update_artifact_delivery(
+    db: aiosqlite.Connection,
+    artifact_id: str,
+    *,
+    slack_status: str,
+    slack_file_id: str | None = None,
+    slack_error: str | None = None,
+) -> None:
+    await db.execute(
+        """UPDATE artifacts
+           SET slack_status = ?, slack_file_id = ?, slack_error = ?, updated_at = datetime('now')
+           WHERE artifact_id = ?""",
+        (slack_status, slack_file_id, slack_error, artifact_id),
+    )
+    await db.commit()
+
+
+async def update_artifact_links_and_retention(
+    db: aiosqlite.Connection,
+    artifact_id: str,
+    *,
+    drive_url: str | None = None,
+    retention_state: str | None = None,
+) -> None:
+    await db.execute(
+        """UPDATE artifacts
+           SET drive_url = COALESCE(?, drive_url),
+               retention_state = COALESCE(?, retention_state),
+               updated_at = datetime('now')
+           WHERE artifact_id = ?""",
+        (drive_url, retention_state, artifact_id),
+    )
+    await db.commit()
+
+
+async def get_thread_artifacts(db: aiosqlite.Connection, thread_ts: str) -> list[Artifact]:
+    db.row_factory = aiosqlite.Row
+    async with db.execute("SELECT * FROM artifacts WHERE thread_ts = ? ORDER BY id ASC", (thread_ts,)) as cur:
+        rows = await cur.fetchall()
+    return [_artifact_from_row(row) for row in rows]
+
+
+# Poll scheduling
 
 
 async def upsert_poll(db: aiosqlite.Connection, poll: Poll) -> None:

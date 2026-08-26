@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import uuid
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, cast
 
 import anthropic
 import structlog
@@ -95,7 +95,9 @@ class ManagedAgentBackend:
             async with self.client.beta.sessions.events.stream(session_id) as stream:  # type: ignore[attr-defined]
                 await self.client.beta.sessions.events.send(  # type: ignore[attr-defined]
                     session_id,
-                    events=[event_payload],
+                    # The beta SDK's generated union rejects an incrementally
+                    # assembled payload even though it matches the wire schema.
+                    events=cast(Any, [event_payload]),
                 )
 
                 async for event in stream:
@@ -113,13 +115,16 @@ class ManagedAgentBackend:
             async with self.client.beta.sessions.events.stream(session_id) as stream:  # type: ignore[attr-defined]
                 await self.client.beta.sessions.events.send(  # type: ignore[attr-defined]
                     session_id,
-                    events=[
-                        {
-                            "type": "user.custom_tool_result",
-                            "tool_use_id": tool_use_id,
-                            "content": [{"type": "text", "text": result}],
-                        }
-                    ],
+                    events=cast(
+                        Any,
+                        [
+                            {
+                                "type": "user.custom_tool_result",
+                                "tool_use_id": tool_use_id,
+                                "content": [{"type": "text", "text": result}],
+                            }
+                        ],
+                    ),
                 )
 
                 async for event in stream:

@@ -14,8 +14,10 @@ class Settings(BaseSettings):
     anthropic_api_key: str = ""
     agent_id: str = ""
     agent_version: int = 1
-    default_model: str = "claude-opus-4-7"  # Default Claude model
+    default_model: str = "claude-opus-5"  # Default Claude model
     codex_model: str = "gpt-5.6-sol"  # Default Codex model
+    cursor_api_key: str = ""
+    cursor_model: str = "composer-2.5"  # Default Cursor Agent model
     effort: str = "high"  # Reasoning effort: low, medium, high, xhigh, max
     codex_service_tier: str = "fast"  # Codex service tier: "fast" (default) or "" to disable
 
@@ -31,7 +33,7 @@ class Settings(BaseSettings):
     projects_dir: str = str(Path.home() / "Projects")  # parent dir to search when user types "cd gr00t"
 
     # Behaviour
-    default_backend: str = "codex"  # "claude-code", "codex", "messages", or "managed"
+    default_backend: str = "codex"  # "claude-code", "codex", "cursor", "messages", or "managed"
     codex_bin: str = "codex"
     codex_bypass_approvals_and_sandbox: bool = True
     max_turns_per_thread: int = 200

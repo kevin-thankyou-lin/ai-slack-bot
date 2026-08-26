@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS threads (
     thread_ts       TEXT PRIMARY KEY,
     channel_id      TEXT NOT NULL,
     session_id      TEXT NOT NULL,
-    backend_type    TEXT NOT NULL DEFAULT 'messages',
+    backend_type    TEXT NOT NULL DEFAULT 'codex',
     surface         TEXT NOT NULL DEFAULT 'slack_thread',
     auto_approve    INTEGER NOT NULL DEFAULT 0,
     cwd             TEXT NOT NULL DEFAULT '',
@@ -55,10 +55,35 @@ CREATE TABLE IF NOT EXISTS polls (
     created_at      TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS artifacts (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    artifact_id      TEXT NOT NULL UNIQUE,
+    thread_ts        TEXT NOT NULL REFERENCES threads(thread_ts),
+    channel_id       TEXT NOT NULL,
+    path             TEXT NOT NULL,
+    filename         TEXT NOT NULL,
+    media_type       TEXT NOT NULL,
+    size_bytes       INTEGER,
+    sha256           TEXT,
+    producer_kind    TEXT NOT NULL,
+    producer_ref     TEXT NOT NULL DEFAULT '',
+    producer_tool    TEXT NOT NULL DEFAULT '',
+    slack_status     TEXT NOT NULL DEFAULT 'pending',
+    slack_file_id    TEXT,
+    slack_error      TEXT,
+    drive_url        TEXT,
+    retention_state  TEXT NOT NULL DEFAULT 'temporary',
+    created_at       TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at       TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_ts);
 CREATE INDEX IF NOT EXISTS idx_confirmations_thread ON pending_confirmations(thread_ts);
 CREATE INDEX IF NOT EXISTS idx_confirmations_status ON pending_confirmations(status);
 CREATE INDEX IF NOT EXISTS idx_threads_status ON threads(status);
+CREATE INDEX IF NOT EXISTS idx_artifacts_thread ON artifacts(thread_ts, id);
+CREATE INDEX IF NOT EXISTS idx_artifacts_identity ON artifacts(thread_ts, path, sha256);
+CREATE INDEX IF NOT EXISTS idx_artifacts_slack_status ON artifacts(slack_status);
 """
 
 

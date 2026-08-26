@@ -5,7 +5,7 @@ import json
 import re
 import shlex
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from pathlib import Path
 from typing import Any, TypeVar, cast
 
@@ -19,6 +19,7 @@ from ..db.database import Database
 from ..db.models import Poll, Thread
 from ..slack.blocks import build_permission_block, build_summary_block
 from ..slack.file_upload import scan_and_upload_files
+from ..utils.markdown import gfm_to_mrkdwn
 
 logger = structlog.get_logger()
 
@@ -30,6 +31,9 @@ _MODEL_ALIASES = {
     "gpt-54": "gpt-5.4",
     "gpt5.5": "gpt-5.5",
     "gpt-55": "gpt-5.5",
+    "opus5": "claude-opus-5",
+    "opus-5": "claude-opus-5",
+    "claude-opus-4.8": "claude-opus-4-8",
 }
 _SERVICE_TIER_ALIASES = {
     "default": "default",
@@ -48,12 +52,54 @@ STREAM_FLUSH_INTERVAL = 5.0  # fallback: max seconds between Slack message updat
 STREAM_DEBOUNCE_DELAY = 0.4  # flush this long after the last token (primary trigger)
 STREAM_FIRST_POST_DELAY = 0.5  # wait this long before first post (avoids flicker for fast replies)
 STREAM_IDLE_TIMEOUT = 12 * 60 * 60  # fail streams that stop yielding for 12 hours
+PARALLEL_STATUS_TIMEOUT = 10 * 60  # bounded snapshot checks may need remote startup/SSH
+DELTA_SENTENCE_FLUSH_MIN_CHARS = 300  # flush long single-line text at a sentence end
 TEXT_DELTA_FINAL_MARKER = ":white_check_mark:"
 
 # Sentinel Claude can include in its final response to self-schedule a poll.
 # Format: POLL_START: <interval> <prompt>  e.g. POLL_START: 10m check conversion log
 POLL_START_RE = re.compile(
     r"POLL_START:\s*(\d+)\s*(m|min|h|hr|s|sec)\s+(.+?)(?:\n|$)",
+    re.IGNORECASE,
+)
+POLL_START_LINE_RE = re.compile(r"^[ \t]*POLL_START:", re.IGNORECASE | re.MULTILINE)
+POLL_COMPLETE_RE = re.compile(r"^[ \t]*POLL_COMPLETE[ \t]*$", re.IGNORECASE | re.MULTILINE)
+
+# Conversational requests that should operate the scheduler directly instead of
+# relying on the agent to remember to emit POLL_START.  The relaxed spelling of
+# "polling" intentionally covers common Slack typos such as "poling" and
+# "poliing".
+_USER_POLL_CONTINUE_RE = re.compile(
+    r"^(?:keep|continue|resume|restart)(?:\s+on|\s+the)?\s+pol{1,2}i+ng\b(?P<details>.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+# Agent prose that unambiguously says monitoring should continue.  This must win
+# over unrelated terminal words such as "acceptance complete" for one subtask.
+_POLL_CONTINUATION_PATTERNS = re.compile(
+    r"\b(?:"
+    r"(?:monitoring|polling)(?:\s+is)?\s+(?:active|continuing|continues|ongoing|in\s+progress)"
+    r"|(?:monitoring|polling)\s+(?:continues|remains\s+necessary|is\s+still\s+needed)"
+    r"|recovery(?:\s+is)?\s+(?:progressing|running|ongoing|in\s+progress)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Obvious status pings — always routed to a bounded parallel-status session.
+_STATUS_PING_RE = re.compile(
+    r"^(?:"
+    r"(?:hello|hi|hey|ping|anyone\s+there)"
+    r"|how(?:'?re|\s+are)\s+(?:we|things|you)\s+(?:doing|going)(?:\s+(?:now|today))?"
+    r"(?:\s+(?:on|with|for)\b[^;\n]{1,180})?"
+    r"|how(?:'?s|\s+is)\s+(?:it|everything)\s+(?:going|doing)"
+    r"|how\s+it\s+going"
+    r"|(?:any\s+)?updates?"
+    r"|status"
+    r"|still\s+(?:alive|running|going|working)"
+    r"|what(?:'?s|\s+is)\s+(?:the\s+)?status"
+    r"|progress"
+    r"|you\s+(?:there|alive)"
+    r")$",
     re.IGNORECASE,
 )
 
@@ -75,7 +121,6 @@ ONGOING_POLL_INTERVAL_MIN = 5  # polling interval for ongoing work with no ETA
 _TERMINAL_PATTERNS = re.compile(
     r"\b(?:"
     r"(?:all\s+)?(?:done|complete(?:d)?|finished|succeeded|ready|ship(?:ped)?|landed)\b"
-    r"|\bPOLL_COMPLETE\b"
     r"|success(?:\s+rate)?[:=]\s*\d"
     r"|exit(?:ed|ing)?\s+(?:code\s+)?0\b"
     r")",
@@ -117,6 +162,17 @@ _ETA_RE = re.compile(
     r"\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?|[smh])\b",
     re.IGNORECASE,
 )
+_FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
+
+
+def _mask_code_examples(text: str) -> str:
+    """Replace code spans with spaces while preserving offsets for ETA subjects."""
+
+    def _spaces(match: re.Match[str]) -> str:
+        return " " * len(match.group(0))
+
+    return _INLINE_CODE_RE.sub(_spaces, _FENCED_CODE_RE.sub(_spaces, text))
 
 
 def _parse_eta_minutes(hi: str, lo: str | None, unit: str) -> int | None:
@@ -171,7 +227,8 @@ def _find_earliest_eta(text: str) -> tuple[int, int, str] | None:
     When multiple ETAs appear, pick the smallest (soonest) so we poll in time.
     """
     best: tuple[int, int, str] | None = None
-    for m in _ETA_RE.finditer(text):
+    visible_text = _mask_code_examples(text)
+    for m in _ETA_RE.finditer(visible_text):
         minutes = _parse_eta_minutes(m.group(1), m.group(2), m.group(3))
         if minutes is None or minutes <= 0 or minutes > 60 * 24:
             continue  # skip nonsense (negative, zero, > 24h)
@@ -216,10 +273,15 @@ class _StreamBuffer:
         self._thinking_ts: str | None = None
         self._thinking_channel: str | None = None
         self._debounce_task: asyncio.Task[None] | None = None
+        self._flush_lock = asyncio.Lock()
         self._tool_count = 0
 
     async def _debounced_flush(self) -> None:
         await asyncio.sleep(STREAM_DEBOUNCE_DELAY)
+        # Once posting starts, new deltas must schedule a later flush instead of
+        # cancelling this task and losing the chunk already removed from pending.
+        if self._debounce_task is asyncio.current_task():
+            self._debounce_task = None
         await self.flush()
 
     async def append(self, delta: str) -> None:
@@ -269,7 +331,11 @@ class _StreamBuffer:
         self._debounce_task = asyncio.create_task(self._debounced_flush())
 
     async def flush(self, *, force: bool = False) -> None:
-        if not self._stream_updates:
+        async with self._flush_lock:
+            await self._flush_locked(force=force)
+
+    async def _flush_locked(self, *, force: bool = False) -> None:
+        if not self._stream_updates and not force:
             return
         text_to_post = self._pending_delta_text if self._emit_deltas else self._text
         if not self._dirty or not text_to_post:
@@ -281,12 +347,62 @@ class _StreamBuffer:
             if elapsed < STREAM_FIRST_POST_DELAY:
                 return
 
-        self._dirty = False
         if self._emit_deltas:
-            self._pending_delta_text = ""
-            await self._say(text=text_to_post, thread_ts=self.thread_ts)
+            requeue_prefix = text_to_post
+            if not force:
+                # Each flush posts a separate Slack message, so cut at the last
+                # newline to avoid splitting sentences mid-stream; the remainder
+                # stays buffered for the next flush or finalize(). For long
+                # single-line paragraphs, fall back to the last sentence end so
+                # streaming doesn't stall until the paragraph completes.
+                poll_start = POLL_START_LINE_RE.search(text_to_post)
+                if poll_start:
+                    # Control lines are stripped only after the stream ends. Hold
+                    # the whole line so sentence-based flushing cannot expose a
+                    # long poll prompt before that final stripping step.
+                    cut = poll_start.start()
+                    remainder_start = cut
+                else:
+                    cut = text_to_post.rfind("\n")
+                    remainder_start = cut + 1
+                if not poll_start and cut < 0 and len(text_to_post) >= DELTA_SENTENCE_FLUSH_MIN_CHARS:
+                    sentence_end = max(
+                        text_to_post.rfind(". "),
+                        text_to_post.rfind("! "),
+                        text_to_post.rfind("? "),
+                    )
+                    if sentence_end >= 0:
+                        cut = sentence_end + 1
+                        remainder_start = sentence_end + 2
+                if cut < 0:
+                    return
+                if text_to_post[:cut].count("```") % 2 == 1:
+                    return  # inside an open code fence — wait for it to close
+                requeue_prefix = text_to_post[:remainder_start]
+                remainder = text_to_post[remainder_start:]
+                text_to_post = text_to_post[:cut].rstrip()
+                self._pending_delta_text = remainder
+                self._dirty = bool(remainder)
+                if not text_to_post:
+                    return
+            else:
+                self._pending_delta_text = ""
+                self._dirty = False
+            try:
+                await self._say(text=gfm_to_mrkdwn(text_to_post), thread_ts=self.thread_ts)
+            except asyncio.CancelledError:
+                self._pending_delta_text = requeue_prefix + self._pending_delta_text
+                self._dirty = True
+                raise
+            except Exception:
+                # Post failed (e.g. Slack rate limit) — requeue so the chunk
+                # isn't silently dropped; a later flush or finalize retries it.
+                self._pending_delta_text = requeue_prefix + self._pending_delta_text
+                self._dirty = True
+                logger.warning("stream_buffer.delta_post_failed", thread_ts=self.thread_ts)
             return
 
+        self._dirty = False
         if self._slack_msg_ts is None:
             # Replace the "Thinking..." message if we have one
             if self._thinking_ts and self._thinking_channel:
@@ -294,7 +410,7 @@ class _StreamBuffer:
                     await self._client.chat_update(
                         channel=self._thinking_channel,
                         ts=self._thinking_ts,
-                        text=self._text + " :writing_hand:",
+                        text=gfm_to_mrkdwn(self._text) + " :writing_hand:",
                     )
                     self._slack_msg_ts = self._thinking_ts
                     self._channel_id = self._thinking_channel
@@ -303,7 +419,7 @@ class _StreamBuffer:
                 except Exception:
                     logger.warning("stream_buffer.thinking_update_failed", thread_ts=self.thread_ts)
             else:
-                result = await self._say(text=self._text + " :writing_hand:", thread_ts=self.thread_ts)
+                result = await self._say(text=gfm_to_mrkdwn(self._text) + " :writing_hand:", thread_ts=self.thread_ts)
                 if isinstance(result, dict):
                     self._slack_msg_ts = result.get("ts")
                     self._channel_id = result.get("channel")
@@ -312,18 +428,18 @@ class _StreamBuffer:
                 await self._client.chat_update(
                     channel=self._channel_id,
                     ts=self._slack_msg_ts,
-                    text=self._text + " :writing_hand:",
+                    text=gfm_to_mrkdwn(self._text) + " :writing_hand:",
                 )
             except Exception:
                 logger.warning("stream_buffer.update_failed", thread_ts=self.thread_ts)
 
-    async def finalize(self) -> str:
+    async def finalize(self, final_marker: str = TEXT_DELTA_FINAL_MARKER) -> str:
         """Post final text — no typing indicator. Mentions user to signal task complete."""
         if self._debounce_task and not self._debounce_task.done():
             self._debounce_task.cancel()
         if self._emit_deltas:
             if self._text:
-                marker = f"\n\n{TEXT_DELTA_FINAL_MARKER}"
+                marker = f"\n\n{final_marker}"
                 self._pending_delta_text += marker
                 self._dirty = True
             await self.flush(force=True)
@@ -339,17 +455,68 @@ class _StreamBuffer:
 
         if msg_ts and channel and final_text:
             try:
-                await self._client.chat_update(channel=channel, ts=msg_ts, text=final_text)
+                await self._client.chat_update(channel=channel, ts=msg_ts, text=gfm_to_mrkdwn(final_text))
             except Exception:
                 logger.warning("stream_buffer.finalize_failed", thread_ts=self.thread_ts)
         elif self._text:
             # Never posted yet (fast response) — post once cleanly
-            await self._say(text=final_text, thread_ts=self.thread_ts)
+            await self._say(text=gfm_to_mrkdwn(final_text), thread_ts=self.thread_ts)
         return self._text
 
     @property
     def has_content(self) -> bool:
         return bool(self._text)
+
+
+def _normalize_status_ping_text(text: str) -> str:
+    return re.sub(r"[.!?,]+$", "", text.strip()).strip()
+
+
+def is_status_ping(text: str) -> bool:
+    """Return True when *text* is a short status check rather than a new task."""
+    normalized = _normalize_status_ping_text(text)
+    if not normalized or "\n" in normalized or len(normalized) > 240:
+        return False
+    return bool(_STATUS_PING_RE.match(normalized))
+
+
+def is_foreground_monitor_command(command: str) -> bool:
+    """Return True for shell commands that babysit status in the foreground."""
+    normalized = " ".join(command.strip().lower().split())
+    if not normalized:
+        return False
+    if re.search(r"\bwatch\s", normalized):
+        return True
+    if re.search(r"\btail\b[^;|&]*(?:\s-f\b|\s--follow(?:=\S+)?)", normalized):
+        return True
+    if re.search(r"\b(?:while|until)\b", normalized):
+        return True
+    for match in re.finditer(r"\bsleep\s+(\d+(?:\.\d+)?)\s*([smh]?)\b", normalized):
+        duration = float(match.group(1))
+        unit = match.group(2)
+        seconds = duration * ({"": 1, "s": 1, "m": 60, "h": 3600}[unit])
+        if seconds >= 10:
+            return True
+    return False
+
+
+def has_poll_complete(text: str) -> bool:
+    """Return True only for a standalone POLL_COMPLETE control line."""
+    return bool(POLL_COMPLETE_RE.search(text))
+
+
+def _status_ping_prompt(user_text: str, recent_context: str = "") -> str:
+    prompt = (
+        "[Parallel status check — runs alongside the main task in this thread; "
+        "do not interrupt or stop it. Use only one-shot reads of tmux panes, "
+        "workflow status, log files, process state, or output paths. Never run "
+        "sleep, watch, tail-follow, or a polling loop; report the current snapshot "
+        "and return immediately. Be concise.\n\n"
+        f"User asked: {user_text.strip()}"
+    )
+    if recent_context:
+        prompt += f"\n\nRecent thread context:\n{recent_context}"
+    return prompt
 
 
 class StreamIdleTimeout(TimeoutError):
@@ -383,6 +550,13 @@ class ThreadCoordinator:
         self._stream_buffers: dict[str, _StreamBuffer] = {}
         self._polls: dict[str, asyncio.Task[None]] = {}  # thread_ts -> poll task
         self._queues: dict[str, asyncio.Queue[tuple[str, str, str, Any, Any, str]]] = {}  # thread_ts -> message queue
+        self._side_tasks: set[asyncio.Task[None]] = set()
+
+    def _start_side_task(self, awaitable: Coroutine[Any, Any, None]) -> None:
+        """Retain a parallel status/btw task until it finishes."""
+        task = asyncio.create_task(awaitable)
+        self._side_tasks.add(task)
+        task.add_done_callback(self._side_tasks.discard)
 
     async def mark_assistant_thread(self, thread_ts: str, channel_id: str, user_id: str = "") -> Thread:
         """Ensure an Assistant thread has a persisted conversation record."""
@@ -598,6 +772,20 @@ class ThreadCoordinator:
             await self._handle_poll(thread_ts, channel_id, poll_match.group(1).strip(), say, client, user_id)
             return
 
+        # "Keep polling" is an operation, not an agent prompt. Route it directly
+        # to the scheduler so a missing POLL_START sentinel cannot lose the watch.
+        poll_continue_match = _USER_POLL_CONTINUE_RE.match(text.strip())
+        if poll_continue_match:
+            await self._handle_poll_continue(
+                thread_ts,
+                channel_id,
+                poll_continue_match.group("details"),
+                say,
+                client,
+                user_id,
+            )
+            return
+
         # Handle stop/cancel command (also stops polls, flushes queue)
         if text.strip().lower() in ("stop", "cancel", "abort", "nevermind", "nvm"):
             self._flush_queue(thread_ts)
@@ -625,22 +813,78 @@ class ThreadCoordinator:
         # Handle btw (side-channel question — runs in parallel, doesn't block the main task)
         btw_match = re.match(r"^btw[:\s]+(.+)$", text.strip(), re.IGNORECASE | re.DOTALL)
         if btw_match:
-            btw_text = btw_match.group(1).strip()
-            _btw_task = asyncio.create_task(self._process_btw(thread_ts, channel_id, btw_text, say, client, user_id))  # noqa: RUF006
+            btw_text = await self._build_btw_prompt(thread_ts, btw_match.group(1).strip())
+            self._start_side_task(self._process_btw(thread_ts, channel_id, btw_text, say, client, user_id))
+            return
+
+        # A status request is observational, even when the main session is idle.
+        # Always use a disposable bounded session so it cannot resume historical
+        # work and start foreground monitoring in the thread's primary turn.
+        if is_status_ping(text):
+            status_text = await self._build_status_ping_prompt(thread_ts, text)
+            self._start_side_task(
+                self._process_btw(
+                    thread_ts,
+                    channel_id,
+                    status_text,
+                    say,
+                    client,
+                    user_id,
+                    parallel_kind="parallel_status",
+                )
+            )
+            logger.info(
+                "coordinator.status_ping_parallel",
+                thread_ts=thread_ts,
+                text=text[:50],
+                main_turn_active=thread_ts in self._active and not self._active[thread_ts].done(),
+            )
             return
 
         if thread_ts in self._active and not self._active[thread_ts].done():
             # Queue the message instead of dropping it
             if thread_ts not in self._queues:
                 self._queues[thread_ts] = asyncio.Queue()
-            await self._queues[thread_ts].put((thread_ts, channel_id, text, say, client, user_id))
+            queue = self._queues[thread_ts]
+            first_queued_message = queue.empty()
+            await queue.put((thread_ts, channel_id, text, say, client, user_id))
             logger.info("coordinator.queued", thread_ts=thread_ts, text=text[:50])
-            if await self._thread_verbose(thread_ts):
-                await say(text=":inbox_tray: Queued — will process after current task finishes.", thread_ts=thread_ts)
+            if first_queued_message or await self._thread_verbose(thread_ts):
+                await say(
+                    text=(
+                        ":inbox_tray: Queued behind the current task. "
+                        "Use `btw:` for a parallel side question; short status pings run immediately."
+                    ),
+                    thread_ts=thread_ts,
+                )
             return
 
         task = asyncio.create_task(self._process_and_drain(thread_ts, channel_id, text, say, client, user_id))
         self._active[thread_ts] = task
+
+    async def _recent_thread_context(self, thread_ts: str) -> str:
+        """Format the bounded thread history shared by disposable side sessions."""
+        async with self.db._connect() as db:
+            messages = await queries.get_messages(db, thread_ts)
+        context_lines = []
+        for message in messages[-6:]:
+            role = "User" if message.role == "user" else "Assistant"
+            content = " ".join(message.content.split())[:600]
+            if content:
+                context_lines.append(f"{role}: {content}")
+        return "\n".join(context_lines)
+
+    async def _build_btw_prompt(self, thread_ts: str, user_text: str) -> str:
+        """Give a disposable btw session the same recent context as a status session."""
+        prompt = user_text.strip()
+        recent_context = await self._recent_thread_context(thread_ts)
+        if recent_context:
+            prompt += f"\n\nRecent thread context:\n{recent_context}"
+        return prompt
+
+    async def _build_status_ping_prompt(self, thread_ts: str, user_text: str) -> str:
+        """Give a disposable status session enough context to identify the work."""
+        return _status_ping_prompt(user_text, await self._recent_thread_context(thread_ts))
 
     def _split_cd_target(self, tail: str) -> tuple[str, str]:
         """Split a `cd` command tail into the directory target and trailing prompt."""
@@ -719,7 +963,7 @@ class ThreadCoordinator:
         return None
 
     def _default_backend_type(self) -> str:
-        return str(getattr(self.backend, "default_backend_type", "messages"))
+        return str(getattr(self.backend, "default_backend_type", "codex"))
 
     def _available_backend_types(self) -> tuple[str, ...]:
         if hasattr(self.backend, "available_backend_types"):
@@ -1055,24 +1299,7 @@ class ThreadCoordinator:
             async with self.db._connect() as db:
                 await queries.delete_poll(db, thread_ts)
 
-        task = self._active.get(thread_ts)
-        if task and not task.done():
-            # Interrupt the agent process and tear down its client so buffered events
-            # from a cancelled turn do not leak into the next request.
-            async with self.db._connect() as db:
-                thread = await queries.get_thread(db, thread_ts)
-            if thread:
-                self._register_thread_backend(thread)
-            if thread and hasattr(self.backend, "interrupt"):
-                await self.backend.interrupt(thread.session_id)
-
-            task.cancel()
-            self._active.pop(thread_ts, None)
-            self._stream_buffers.pop(thread_ts, None)
-
-            if thread and hasattr(self.backend, "_reset_client"):
-                await self.backend._reset_client(thread.session_id)
-
+        if await self._cancel_active_task(thread_ts):
             await say(text=":octagonal_sign: Stopped. Send a new message to continue.", thread_ts=thread_ts)
             logger.info("coordinator.stopped", thread_ts=thread_ts)
         else:
@@ -1087,26 +1314,16 @@ class ThreadCoordinator:
             async with self.db._connect() as db:
                 await queries.delete_poll(db, thread_ts)
 
-        # Stop running task if any
-        task = self._active.get(thread_ts)
-        if task and not task.done():
+        stopped_active_task = await self._cancel_active_task(thread_ts)
+
+        # Disconnect the client to free resources
+        if not stopped_active_task:
             async with self.db._connect() as db:
                 thread = await queries.get_thread(db, thread_ts)
             if thread:
                 self._register_thread_backend(thread)
-            if thread and hasattr(self.backend, "interrupt"):
-                await self.backend.interrupt(thread.session_id)
-            task.cancel()
-            self._active.pop(thread_ts, None)
-            self._stream_buffers.pop(thread_ts, None)
-
-        # Disconnect the client to free resources
-        async with self.db._connect() as db:
-            thread = await queries.get_thread(db, thread_ts)
-        if thread:
-            self._register_thread_backend(thread)
-        if thread and hasattr(self.backend, "_reset_client"):
-            await self.backend._reset_client(thread.session_id)
+            if thread and hasattr(self.backend, "_reset_client"):
+                await self.backend._reset_client(thread.session_id)
 
         await say(
             text=":white_check_mark: Done. Thread closed. Start a new message for a fresh conversation.",
@@ -1127,28 +1344,45 @@ class ThreadCoordinator:
 
     async def _reset_thread_client(self, thread_ts: str) -> Thread | None:
         """Stop running task and disconnect client. Returns the thread record."""
-        task = self._active.get(thread_ts)
-        if task and not task.done():
-            async with self.db._connect() as db:
-                thread = await queries.get_thread(db, thread_ts)
-            if thread:
-                self._register_thread_backend(thread)
-            if thread and hasattr(self.backend, "interrupt"):
-                await self.backend.interrupt(thread.session_id)
-            task.cancel()
-            self._active.pop(thread_ts, None)
-            self._stream_buffers.pop(thread_ts, None)
+        stopped_active_task = await self._cancel_active_task(thread_ts)
 
         async with self.db._connect() as db:
             thread = await queries.get_thread(db, thread_ts)
         if thread:
             self._register_thread_backend(thread)
-            if hasattr(self.backend, "_reset_client"):
+            if not stopped_active_task and hasattr(self.backend, "_reset_client"):
                 await self.backend._reset_client(thread.session_id)
             thread.cc_session_id = ""
             async with self.db._connect() as db:
                 await queries.upsert_thread(db, thread)
         return thread
+
+    async def _cancel_active_task(self, thread_ts: str) -> bool:
+        """Interrupt and await an active turn so its task owns SDK cleanup."""
+        task = self._active.get(thread_ts)
+        if task is None or task.done():
+            return False
+
+        async with self.db._connect() as db:
+            thread = await queries.get_thread(db, thread_ts)
+        if thread:
+            self._register_thread_backend(thread)
+            if hasattr(self.backend, "interrupt"):
+                try:
+                    await self.backend.interrupt(thread.session_id)
+                except Exception:
+                    logger.exception("coordinator.interrupt_error", thread_ts=thread_ts)
+
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.exception("coordinator.cancelled_task_error", thread_ts=thread_ts)
+        self._active.pop(thread_ts, None)
+        self._stream_buffers.pop(thread_ts, None)
+        return True
 
     def _settings_label(self, thread: Thread | None) -> str:
         parts = []
@@ -1226,6 +1460,25 @@ class ThreadCoordinator:
         self, thread_ts: str, channel_id: str, args: str, say: Any, client: Any, user_id: str
     ) -> None:
         """Start or stop a recurring poll in this thread."""
+        if args.strip().lower() == "status":
+            poll_task = self._polls.get(thread_ts)
+            if poll_task is None or poll_task.done():
+                await say(text="No active poll in this thread.", thread_ts=thread_ts)
+                return
+
+            async with self.db._connect() as db:
+                polls = await queries.get_all_polls(db)
+            poll = next((item for item in polls if item.thread_ts == thread_ts), None)
+            if poll is None:
+                await say(text=":repeat: Poll is active in this thread.", thread_ts=thread_ts)
+                return
+
+            await say(
+                text=f":repeat: Poll active — every {poll.interval_secs}s: `{poll.prompt}`",
+                thread_ts=thread_ts,
+            )
+            return
+
         if args.strip().lower() == "stop":
             poll_task = self._polls.pop(thread_ts, None)
             if poll_task:
@@ -1237,11 +1490,15 @@ class ThreadCoordinator:
                 await say(text="No active poll in this thread.", thread_ts=thread_ts)
             return
 
-        # Parse: "poll 10m check osmo status" or "poll 1h check status"
+        # Parse: "poll 10m check workflow status" or "poll 1h check status"
         interval_match = re.match(r"^(\d+)\s*(m|min|h|hr|s|sec)\s+(.+)$", args.strip(), re.IGNORECASE | re.DOTALL)
         if not interval_match:
             await say(
-                text="Usage: `poll <interval> <prompt>`\nExamples: `poll 10m check osmo status`, `poll 1h check eval results`, `poll stop`",
+                text=(
+                    "Usage: `poll <interval> <prompt>`\n"
+                    "Examples: `poll 10m check workflow status`, `poll 1h check eval results`, "
+                    "`poll status`, `poll stop`"
+                ),
                 thread_ts=thread_ts,
             )
             return
@@ -1250,6 +1507,34 @@ class ThreadCoordinator:
         unit = interval_match.group(2).lower()
         prompt = interval_match.group(3).strip()
         await self._start_poll_task(thread_ts, channel_id, prompt, amount, unit, say, client, user_id)
+
+    async def _handle_poll_continue(
+        self,
+        thread_ts: str,
+        channel_id: str,
+        details: str,
+        say: Any,
+        client: Any,
+        user_id: str,
+    ) -> None:
+        """Keep an existing poll or start a safe generic monitor when none exists."""
+        poll_task = self._polls.get(thread_ts)
+        if poll_task is not None and not poll_task.done():
+            await say(text=":repeat: Poll already active — monitoring continues.", thread_ts=thread_ts)
+            return
+
+        details = re.sub(r"^[\s,;:.-]*(?:and\s+)?", "", details, flags=re.IGNORECASE).strip()
+        prompt = (
+            "Continue monitoring the ongoing background work referenced in this thread. "
+            "Check the relevant workflow state, tmux panes, logs, queues, and output artifacts; "
+            "repair verified stalls without duplicating healthy work. "
+        )
+        if details:
+            prompt += f"The user also requested: {details}. "
+        prompt += "Output POLL_COMPLETE on its own line only when the requested work is truly finished."
+        await self._start_poll_task(
+            thread_ts, channel_id, prompt, ONGOING_POLL_INTERVAL_MIN, "m", say, client, user_id
+        )
 
     async def _start_poll_task(
         self,
@@ -1316,8 +1601,8 @@ class ThreadCoordinator:
             "_This is an automated periodic check. Based on the results:_\n"
             "- _If still in progress and looks healthy, give a brief status update._\n"
             "- _If something needs fixing, go ahead and fix it._\n"
-            "- _If the task is complete or no longer needs monitoring, "
-            "include POLL_COMPLETE in your response to stop this recurring check._\n"
+            "- _If the task is complete or no longer needs monitoring, output POLL_COMPLETE "
+            "on its own line to stop this recurring check. Never mention that token otherwise._\n"
         )
         try:
             while True:
@@ -1360,7 +1645,7 @@ class ThreadCoordinator:
                     messages = await queries.get_messages(db, thread_ts)
                 if messages:
                     last_msg = messages[-1]
-                    if last_msg.role == "assistant" and "POLL_COMPLETE" in last_msg.content:
+                    if last_msg.role == "assistant" and has_poll_complete(last_msg.content):
                         logger.info("coordinator.poll_auto_stopped", thread_ts=thread_ts)
                         self._polls.pop(thread_ts, None)
                         async with self.db._connect() as db2:
@@ -1382,9 +1667,17 @@ class ThreadCoordinator:
         say: Any,
         client: Any,
         user_id: str = "",
+        *,
+        parallel_kind: str = "btw",
     ) -> None:
-        """Process a side-channel 'btw' question on a temporary session."""
+        """Process a side-channel question on a temporary session (parallel to the main turn)."""
         btw_session = ""
+        if parallel_kind == "parallel_status":
+            thinking_label = ":twisted_rightwards_arrows: parallel status — checking..."
+            failure_label = ":warning: Parallel status check failed."
+        else:
+            thinking_label = ":speech_balloon: btw — thinking..."
+            failure_label = ":warning: btw question failed."
         try:
             # Copy the thread's cwd to the temp session
             async with self.db._connect() as db:
@@ -1399,7 +1692,7 @@ class ThreadCoordinator:
             buf_key = f"btw:{thread_ts}:{btw_session}"
             response_mode = self._response_mode(thread)
             if thread and thread.verbose:
-                thinking_result = await say(text=":speech_balloon: btw — thinking...", thread_ts=thread_ts)
+                thinking_result = await say(text=thinking_label, thread_ts=thread_ts)
                 thinking_ts = thinking_result.get("ts") if isinstance(thinking_result, dict) else None
                 thinking_channel = thinking_result.get("channel") if isinstance(thinking_result, dict) else None
             else:
@@ -1425,12 +1718,57 @@ class ThreadCoordinator:
 
             flush_task = asyncio.create_task(_periodic_flush())
             try:
-                async for event in _iter_stream_with_timeout(
-                    self.backend.send_message(btw_session, text),
-                    STREAM_IDLE_TIMEOUT,
-                    thread_ts,
-                ):
-                    await self._handle_event(event, buf_key, btw_session, user_id, say, client)
+
+                async def _consume_stream() -> None:
+                    async for event in _iter_stream_with_timeout(
+                        self.backend.send_message(btw_session, text),
+                        STREAM_IDLE_TIMEOUT,
+                        thread_ts,
+                    ):
+                        command = event.tool_name
+                        if event.tool_input:
+                            for key in ("command", "cmd"):
+                                candidate = event.tool_input.get(key)
+                                if isinstance(candidate, str):
+                                    command = candidate
+                                    break
+                        if (
+                            parallel_kind == "parallel_status"
+                            and event.type == EventType.TOOL_ACTIVITY
+                            and is_foreground_monitor_command(command)
+                        ):
+                            logger.warning(
+                                "coordinator.status_foreground_monitor_blocked",
+                                thread_ts=thread_ts,
+                                command=command[:300],
+                            )
+                            if hasattr(self.backend, "interrupt"):
+                                await self.backend.interrupt(btw_session)
+                            await buf.append_text_block(
+                                "Status check stopped because it attempted foreground monitoring. "
+                                "Use the existing recurring poll for continued monitoring; this "
+                                "snapshot did not affect the main task."
+                            )
+                            return
+                        await self._handle_event(event, buf_key, btw_session, user_id, say, client)
+
+                if parallel_kind == "parallel_status":
+                    try:
+                        await asyncio.wait_for(_consume_stream(), timeout=PARALLEL_STATUS_TIMEOUT)
+                    except asyncio.TimeoutError:
+                        logger.warning(
+                            "coordinator.status_timeout",
+                            thread_ts=thread_ts,
+                            timeout_seconds=PARALLEL_STATUS_TIMEOUT,
+                        )
+                        if hasattr(self.backend, "interrupt"):
+                            await self.backend.interrupt(btw_session)
+                        await buf.append_text_block(
+                            "Status check reached its 10-minute limit and was stopped; "
+                            "the main task remains unaffected."
+                        )
+                else:
+                    await _consume_stream()
             finally:
                 flush_task.cancel()
                 if buf.has_content:
@@ -1442,8 +1780,8 @@ class ThreadCoordinator:
                 await self.backend._reset_client(btw_session)
 
         except Exception:
-            logger.exception("coordinator.btw_error", thread_ts=thread_ts)
-            await say(text=":warning: btw question failed.", thread_ts=thread_ts)
+            logger.exception("coordinator.btw_error", thread_ts=thread_ts, parallel_kind=parallel_kind)
+            await say(text=failure_label, thread_ts=thread_ts)
 
     async def handle_tool_confirmation(
         self,
@@ -1515,8 +1853,17 @@ class ThreadCoordinator:
             return
         final_text = await buf.finalize()
         async with self.db._connect() as db_conn:
-            await queries.add_message(db_conn, thread_ts, "assistant", final_text)
-        await scan_and_upload_files(client, channel_id, thread_ts, "", final_text)
+            message_id = await queries.add_message(db_conn, thread_ts, "assistant", final_text)
+        await scan_and_upload_files(
+            client,
+            channel_id,
+            thread_ts,
+            "",
+            final_text,
+            db=self.db,
+            producer_kind="assistant_message",
+            producer_ref=str(message_id),
+        )
 
     async def _sync_backend_state(self, thread: Thread) -> None:
         """Push per-thread settings (auto-approve, cwd, resume ID) into the backend."""
@@ -1548,6 +1895,18 @@ class ThreadCoordinator:
         tail = text[-200:]
         return bool(self._AUTO_CONTINUE_PATTERNS.search(tail))
 
+    def _final_marker(self, thread_ts: str, buf: _StreamBuffer, poll_request: tuple[int, str, str] | None) -> str:
+        """Pick the end-of-turn marker: hourglass while background work is being
+        monitored (a poll was just requested, or one is still running and this
+        response didn't declare POLL_COMPLETE), checkmark otherwise."""
+        if poll_request is not None:
+            amount, unit, _ = poll_request
+            return f":hourglass_flowing_sand: _waiting on background work — next check in {amount}{unit}_"
+        active_poll = self._polls.get(thread_ts)
+        if active_poll is not None and not active_poll.done() and not has_poll_complete(buf._text):
+            return ":hourglass_flowing_sand: _waiting on background work — monitoring continues_"
+        return TEXT_DELTA_FINAL_MARKER
+
     def _extract_poll_request(self, buf: _StreamBuffer) -> tuple[int, str, str] | None:
         """Find and strip a POLL_START sentinel from the buffer. Returns (amount, unit, prompt).
 
@@ -1563,7 +1922,16 @@ class ThreadCoordinator:
             unit = match.group(2).lower()
             prompt = match.group(3).strip()
             buf._text = POLL_START_RE.sub("", buf._text).strip()
+            # In text-delta mode finalize() posts from the pending buffer, so the
+            # sentinel must be stripped there too or it leaks into the thread.
+            if buf._pending_delta_text:
+                buf._pending_delta_text = POLL_START_RE.sub("", buf._pending_delta_text).strip()
             return amount, unit, prompt
+
+        # Completion is a control sentinel, not a keyword. Phrases such as
+        # "no POLL_COMPLETE yet" must neither stop a poll nor suppress a new one.
+        if has_poll_complete(buf._text):
+            return None
 
         # Auto-detection #1: Claude predicted an ETA — poll at an interval scaled to it
         eta_hit = _find_earliest_eta(buf._text)
@@ -1580,8 +1948,8 @@ class ThreadCoordinator:
             prompt = (
                 f"You previously predicted that '{subject}' would be ready in ~{eta_minutes} minutes. "
                 "Check the current status (the relevant tmux pane, workflow dashboard, log file, or output path) "
-                "and report to the user. Include POLL_COMPLETE in your response if the predicted event has "
-                "occurred or clearly failed."
+                "and report to the user. Output POLL_COMPLETE on its own line only if the predicted event "
+                "has occurred or clearly failed."
             )
             return interval, "m", prompt
 
@@ -1591,10 +1959,21 @@ class ThreadCoordinator:
             prompt = (
                 "You previously said you would follow up when the background task completed. "
                 "Check the relevant tmux session, workflow status, or file that you were waiting on, "
-                "and report the current state to the user. Include POLL_COMPLETE in your response "
+                "and report the current state to the user. Output POLL_COMPLETE on its own line only "
                 "if the task is done or clearly failed."
             )
             return AUTO_POLL_INTERVAL_MIN, "m", prompt
+
+        # Explicit continuation prose overrides terminal words about individual
+        # subtasks (for example, "Can acceptance complete").
+        if _POLL_CONTINUATION_PATTERNS.search(buf._text):
+            logger.info("coordinator.auto_poll_from_continuation", thread_ts=buf.thread_ts)
+            prompt = (
+                "Monitoring was explicitly reported as still active. Check the current background-work state "
+                "and report what changed; repair verified stalls without duplicating healthy work. Output "
+                "POLL_COMPLETE on its own line only when the requested work is truly finished."
+            )
+            return ONGOING_POLL_INTERVAL_MIN, "m", prompt
 
         # Auto-detection #3: Claude reported ongoing status (training/eval/setup/etc.)
         # with neither explicit ETA nor promise — still needs a poll so we learn when
@@ -1604,7 +1983,7 @@ class ThreadCoordinator:
             prompt = (
                 "A background task was reported as still in progress. Check its current state "
                 "(the relevant tmux pane, workflow dashboard, log file, or output path) and report "
-                "what has changed. Include POLL_COMPLETE in your response if the task is now done "
+                "what has changed. Output POLL_COMPLETE on its own line only if the task is now done "
                 "or has clearly failed."
             )
             return ONGOING_POLL_INTERVAL_MIN, "m", prompt
@@ -1745,14 +2124,23 @@ class ThreadCoordinator:
                 flush_task.cancel()
                 if buf.has_content:
                     poll_request = self._extract_poll_request(buf)
-                    final_text = await buf.finalize()
+                    final_text = await buf.finalize(final_marker=self._final_marker(thread_ts, buf, poll_request))
                     async with self.db._connect() as db_conn:
-                        await queries.add_message(db_conn, thread_ts, "assistant", final_text)
+                        message_id = await queries.add_message(db_conn, thread_ts, "assistant", final_text)
                     # Scan the assistant's response text for /tmp/ file paths and upload them.
                     # scan_and_upload_files is also called in _handle_tool_use for the
                     # messages/managed backends, but Claude Code runs tools in-process so
                     # only TEXT events reach the coordinator — this is the only hook we have.
-                    await scan_and_upload_files(client, channel_id, thread_ts, "", final_text)
+                    await scan_and_upload_files(
+                        client,
+                        channel_id,
+                        thread_ts,
+                        "",
+                        final_text,
+                        db=self.db,
+                        producer_kind="assistant_message",
+                        producer_ref=str(message_id),
+                    )
                 self._stream_buffers.pop(thread_ts, None)
 
             # Persist the Claude Code session ID for resume after restart
@@ -1866,12 +2254,17 @@ class ThreadCoordinator:
         elif event.type == EventType.ERROR:
             mention = f"<@{user_id}> " if user_id else ""
             await say(text=f"{mention}:warning: Error: {event.error_message}", thread_ts=thread_ts)
+        elif event.type == EventType.SUBTURN_END:
+            buf = self._stream_buffers.get(thread_ts)
+            if buf:
+                await buf.flush(force=True)
+            logger.info("coordinator.subturn_end", thread_ts=thread_ts)
         elif event.type == EventType.TURN_END:
             logger.info("coordinator.turn_end", thread_ts=thread_ts)
 
     async def _handle_text(self, event: SessionEvent, thread_ts: str, user_id: str, say: Any) -> None:
         mention = f"<@{user_id}> " if user_id else ""
-        text = mention + event.text if mention else event.text
+        text = mention + gfm_to_mrkdwn(event.text) if mention else gfm_to_mrkdwn(event.text)
         result = await say(text=text, thread_ts=thread_ts)
         slack_ts = result.get("ts") if isinstance(result, dict) else None
         async with self.db._connect() as db:
@@ -1917,7 +2310,15 @@ class ThreadCoordinator:
             result = await self._execute_tool(event.tool_name, event.tool_input)
             channel_id = await self._get_channel_id(thread_ts)
             await scan_and_upload_files(
-                client, channel_id, thread_ts, str(event.tool_input.get("command", "")), result
+                client,
+                channel_id,
+                thread_ts,
+                str(event.tool_input.get("command", "")),
+                result,
+                db=self.db,
+                producer_kind="tool",
+                producer_ref=event.tool_use_id,
+                producer_tool=event.tool_name,
             )
 
         async for follow_up in self.backend.send_tool_result(session_id, event.tool_use_id, result):
@@ -1933,7 +2334,15 @@ class ThreadCoordinator:
             blocks = build_summary_block(summary, status)
             await say(text=summary, blocks=blocks, thread_ts=thread_ts)
             return f"Summary posted: {summary}"
-        return await handle_custom_tool(event.tool_name, event.tool_input, channel_id, thread_ts, client)
+        return await handle_custom_tool(
+            event.tool_name,
+            event.tool_input,
+            channel_id,
+            thread_ts,
+            client,
+            db=self.db,
+            producer_ref=event.tool_use_id,
+        )
 
     async def _get_channel_id(self, thread_ts: str) -> str:
         async with self.db._connect() as db:

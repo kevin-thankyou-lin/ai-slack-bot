@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from claude_code_sdk import ResultMessage
-from claude_code_sdk.types import StreamEvent
+from claude_agent_sdk import ClaudeAgentOptions, ResultMessage, StreamEvent
+from claude_agent_sdk._internal.message_parser import parse_message
 
 from claude_slack_bot.agent.backend import EventType
-from claude_slack_bot.agent.claude_code import ClaudeCodeBackend
+from claude_slack_bot.agent.claude_code import CLAUDE_SDK_MAX_BUFFER_SIZE, ClaudeCodeBackend
 
 
 def _make_stream_delta(text: str) -> MagicMock:
@@ -27,6 +29,24 @@ def test_default_idle_timeout_is_7_days() -> None:
     assert ClaudeCodeBackend.IDLE_TIMEOUT == 7 * 24 * 60 * 60
 
 
+def test_sdk_buffer_accepts_image_tool_results() -> None:
+    options = ClaudeAgentOptions(max_buffer_size=CLAUDE_SDK_MAX_BUFFER_SIZE)
+
+    assert CLAUDE_SDK_MAX_BUFFER_SIZE == 16 * 1024 * 1024
+    assert options.max_buffer_size == CLAUDE_SDK_MAX_BUFFER_SIZE
+
+
+def test_sdk_ignores_tool_progress_messages() -> None:
+    message = {
+        "type": "tool_progress",
+        "tool_use_id": "tool-1",
+        "tool_name": "Bash",
+        "elapsed_time_seconds": 30,
+    }
+
+    assert parse_message(message) is None
+
+
 @pytest.mark.asyncio
 async def test_create_session() -> None:
     backend = ClaudeCodeBackend()
@@ -42,7 +62,7 @@ async def test_send_message_success() -> None:
     mock_client = AsyncMock()
     mock_client.query = AsyncMock()
 
-    async def mock_receive() -> None:  # type: ignore[return-type]
+    async def mock_receive() -> AsyncIterator[MagicMock]:
         yield _make_stream_delta("Hello ")
         yield _make_stream_delta("from Claude!")
         yield _make_result_msg("Hello from Claude!")
@@ -85,6 +105,49 @@ async def test_send_message_error_resets_client() -> None:
     assert events[0].type == EventType.ERROR
     assert "connection lost" in events[0].error_message
     assert session_id not in backend._clients
+
+
+@pytest.mark.asyncio
+async def test_interrupt_awaits_sdk_client() -> None:
+    backend = ClaudeCodeBackend()
+    mock_client = AsyncMock()
+    session_id = await backend.create_session()
+    backend._clients[session_id] = mock_client
+
+    await backend.interrupt(session_id)
+
+    mock_client.interrupt.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_turn_closes_client_in_its_owner_task() -> None:
+    backend = ClaudeCodeBackend()
+    mock_client = AsyncMock()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def mock_receive() -> AsyncIterator[MagicMock]:
+        started.set()
+        await release.wait()
+        yield _make_result_msg()
+
+    mock_client.receive_response = mock_receive
+    session_id = await backend.create_session()
+    backend._clients[session_id] = mock_client
+
+    async def consume() -> None:
+        async for _ in backend.send_message(session_id, "Hi"):
+            pass
+
+    task = asyncio.create_task(consume())
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    mock_client.disconnect.assert_awaited_once()
+    assert session_id not in backend._clients
+    assert session_id not in backend._client_tasks
 
 
 @pytest.mark.asyncio

@@ -141,7 +141,9 @@ async def test_text_delta_command_streams_text_without_activity_updates(
     await coordinator._active["1234567890.000105"]
 
     posted_texts = [call.kwargs["text"] for call in mock_say.call_args_list]
-    assert posted_texts == ["hello", " world\n\n:white_check_mark:"]
+    # Deltas without a line boundary are held back so messages never break
+    # mid-sentence; everything lands in the finalize post.
+    assert posted_texts == ["hello world\n\n:white_check_mark:"]
     mock_client.chat_update.assert_not_called()
 
     async with db._connect() as conn:
@@ -220,7 +222,9 @@ async def test_text_delta_mode_posts_only_new_text_from_cumulative_delta_events(
     await coordinator._active["1234567890.000106"]
 
     posted_texts = [call.kwargs["text"] for call in mock_say.call_args_list]
-    assert posted_texts == ["AAAAA", "BBBBB", "CCCCC\n\n:white_check_mark:"]
+    # Cumulative snapshots are deduped to new text only; without a line
+    # boundary the text is held and posted once at finalize.
+    assert posted_texts == ["AAAAABBBBBCCCCC\n\n:white_check_mark:"]
     mock_client.chat_update.assert_not_called()
 
 

@@ -108,6 +108,29 @@ effort high
 backend codex
 ```
 
+### Parallel status pings (while a turn is running)
+
+While the bot is busy on a long turn, short status checks skip the queue and run
+*in parallel* (same mechanism as `btw:`):
+
+```text
+how're we doing?
+status?
+still alive?
+```
+
+Expected:
+
+- the main turn keeps running — no preempt, no queue wait;
+- verbose threads show `:twisted_rightwards_arrows: parallel status — checking...`;
+- the reply inspects tmux/logs/workflow state for the ongoing work only.
+
+Explicit side-channel questions still use the `btw:` prefix:
+
+```text
+btw: what changed in the last 10 minutes?
+```
+
 Expected:
 
 - each command responds inside the Assistant chat;
@@ -134,14 +157,21 @@ Expected:
 In an Assistant chat:
 
 1. Upload a small text/image file with a request to inspect it.
-2. Ask for a generated `/tmp/` image or chart.
-3. Trigger a command that needs approval if using a backend with tool
+2. Ask for a generated image or chart. Verify the agent creates a non-empty,
+   supported file under `/tmp/` and includes its literal absolute path in the
+   final response, such as `Saved to /tmp/test-chart.png`.
+3. Ask for two generated files and verify that both literal `/tmp/...` paths
+   appear in the final response and both files upload.
+4. Confirm that a response saying only "attached" or giving only a filename is
+   not considered a successful attachment response and does not trigger upload.
+5. Trigger a command that needs approval if using a backend with tool
    confirmations.
 
 Expected:
 
 - attached files are downloaded and referenced in the prompt;
-- generated files are uploaded back into the Assistant thread;
+- each existing supported file whose literal `/tmp/...` path appears in the
+  final response is uploaded back into the Assistant thread;
 - permission buttons still work in the Assistant thread.
 
 ## Verification Commands
