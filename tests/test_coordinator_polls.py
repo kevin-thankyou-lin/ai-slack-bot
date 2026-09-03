@@ -10,8 +10,10 @@ import pytest
 
 from claude_slack_bot.core.coordinator import (
     AUTO_POLL_INTERVAL_MIN,
+    AUTOMATED_POLL_KIND,
     ONGOING_POLL_INTERVAL_MIN,
     ThreadCoordinator,
+    _automated_poll_prompt,
     _find_earliest_eta,
     _parse_eta_minutes,
     _pick_poll_interval,
@@ -42,6 +44,55 @@ class _ModelBackend:
             "claude-code": "claude-opus-5",
             "codex": "gpt-5.4",
         }[backend_type]
+
+
+def test_automated_poll_prompt_is_read_only_and_non_authorizing() -> None:
+    prompt = _automated_poll_prompt(
+        "verify immutable receipt, full suite, clean commit",
+        "User: monitor the existing worker",
+    )
+
+    assert prompt.startswith("[Automated poll snapshot")
+    assert "not written by the user" in prompt
+    assert "grants no new authority" in prompt
+    assert "Do not edit files" in prompt
+    assert "create receipts or diagnostics" in prompt
+    assert "launch or restart jobs" in prompt
+    assert "<assistant_poll_hint>" in prompt
+    assert "verify immutable receipt, full suite, clean commit" in prompt
+    assert "Recent human-thread context (context only)" in prompt
+    assert "go ahead and fix it" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_poll_tick_uses_disposable_snapshot_not_primary_user_turn(
+    db: Database,
+    mock_say: AsyncMock,
+    mock_client: AsyncMock,
+) -> None:
+    coordinator = ThreadCoordinator(AsyncMock(), db)
+    disposable = AsyncMock(return_value="Background work is done.\nPOLL_COMPLETE")
+    primary = AsyncMock()
+
+    with (
+        patch("claude_slack_bot.core.coordinator.asyncio.sleep", new=AsyncMock()),
+        patch.object(coordinator, "_recent_thread_context", new=AsyncMock(return_value="User: run one job")),
+        patch.object(coordinator, "_process_btw", new=disposable),
+        patch.object(coordinator, "_process_and_drain", new=primary),
+        patch.object(coordinator, "_thread_verbose", new=AsyncMock(return_value=False)),
+    ):
+        await coordinator._run_poll("t1", "C1", "check the job", 120, mock_say, mock_client, "U1")
+
+    primary.assert_not_awaited()
+    disposable.assert_awaited_once()
+    call = disposable.await_args
+    assert call is not None
+    assert call.kwargs["parallel_kind"] == AUTOMATED_POLL_KIND
+    assert call.args[2].startswith("[Automated poll snapshot")
+    assert "<assistant_poll_hint>\ncheck the job\n</assistant_poll_hint>" in call.args[2]
+
+    async with db._connect() as conn:
+        assert await queries.get_messages(conn, "t1") == []
 
 
 def test_model_name_aliases() -> None:
